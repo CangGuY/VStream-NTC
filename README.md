@@ -2,6 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+**中文** | [English](README_EN.md)
+
 面向 DirectX 11 游戏（如 Microsoft Flight Simulator）的 **`d3d11.dll` 代理层显存虚拟化与冷热分级流式引擎**。通过在运行期透明剥离大型 BCn 纹理的 `Mip 0`（并对大尺寸 `MipLevels == 1` 静态纹理进行冷态降采样），将完整纹理数据压缩存放于系统内存 LZ4 缓存或内存映射的 `.ntcpak` 离线冷库中，并在显存高水位压力下配合延迟释放与滞回锁按 LRU 动态升阶/淘汰，从而在低显存显卡（如 4 GB VRAM）上显著降低常驻显存占用。
 
 ---
@@ -30,7 +32,8 @@
 VStream-NTC/
 ├── CMakeLists.txt             # CMake 构建配置 (x64 / C++20 / MASM)
 ├── LICENSE                    # MIT 开源协议（允许署名商用）
-├── README.md                  # 项目说明文档
+├── README.md                  # 项目说明文档（中文）
+├── README_EN.md               # 项目说明文档（English）
 ├── VStream-NTC.ini.example    # 运行期配置文件示例
 ├── src/
 │   ├── core/                  # 核心调度器 (VSTCCore)、配置加载、BCn 工具、日志
@@ -152,10 +155,16 @@ vstc_packer.exe [--in <dump_or_community_dir> | --community] --out <archive.ntcp
 
 为保持项目开发、文档编写与发布过程的透明性，特此声明：
 
-- **说明文档生成**：本项目的说明文档（包括本 `README.md` 及相关功能/配置说明）使用 AI 生成与整理。
+- **说明文档生成**：本项目的说明文档（包括中英文 `README.md` / `README_EN.md` 及相关功能与配置说明）使用 AI 生成与整理。
 - **技术资料查阅**：在项目开发与研究过程中，使用了 AI 辅助查阅、检索与梳理相关技术资料与接口规范。
 - **打包与上传发布**：本项目的归档打包、开源协议配置以及向 GitHub 仓库与 Release 的上传发布流程均由 AI 协助完成。
 - 如说明文档中存在表述偏差或与代码实际行为不一致之处，请以仓库中的实际源码为准，欢迎通过 Issue 或 Pull Request 指正。
+
+---
+
+## 致谢
+
+特别感谢 **Google Antigravity** 与 **Gemini 4 Neon（基米氖）** 在本项目文档撰写、技术资料查阅、归档打包以及开源发布过程中提供的支持与协助。
 
 ---
 
