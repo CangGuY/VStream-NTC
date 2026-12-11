@@ -1,0 +1,56 @@
+LIBRARY d3d11
+EXPORTS
+    ; ── Intercepted entry points (implemented in C++) ──────────────────
+    D3D11CreateDevice                       = VSTC_D3D11CreateDevice                       @22
+    D3D11CreateDeviceAndSwapChain           = VSTC_D3D11CreateDeviceAndSwapChain           @23
+
+    ; ── Transparent x64 trampoline forwards (matched to Win11 d3d11.dll)
+    D3D11CreateDeviceForD3D12               = VSTC_Tramp_D3D11CreateDeviceForD3D12           @1
+    D3DKMTCloseAdapter                      = VSTC_Tramp_D3DKMTCloseAdapter                  @2
+    D3DKMTDestroyAllocation                 = VSTC_Tramp_D3DKMTDestroyAllocation             @3
+    D3DKMTDestroyContext                    = VSTC_Tramp_D3DKMTDestroyContext                @4
+    D3DKMTDestroyDevice                     = VSTC_Tramp_D3DKMTDestroyDevice                 @5
+    D3DKMTDestroySynchronizationObject      = VSTC_Tramp_D3DKMTDestroySynchronizationObject  @6
+    D3DKMTPresent                           = VSTC_Tramp_D3DKMTPresent                       @7
+    D3DKMTQueryAdapterInfo                  = VSTC_Tramp_D3DKMTQueryAdapterInfo              @8
+    D3DKMTSetDisplayPrivateDriverFormat     = VSTC_Tramp_D3DKMTSetDisplayPrivateDriverFormat @9
+    D3DKMTSignalSynchronizationObject       = VSTC_Tramp_D3DKMTSignalSynchronizationObject   @10
+    D3DKMTUnlock                            = VSTC_Tramp_D3DKMTUnlock                        @11
+    D3DKMTWaitForSynchronizationObject      = VSTC_Tramp_D3DKMTWaitForSynchronizationObject  @12
+    EnableFeatureLevelUpgrade               = VSTC_Tramp_EnableFeatureLevelUpgrade           @13
+    OpenAdapter10                           = VSTC_Tramp_OpenAdapter10                       @14
+    OpenAdapter10_2                         = VSTC_Tramp_OpenAdapter10_2                     @15
+    CreateDirect3D11DeviceFromDXGIDevice    = VSTC_Tramp_CreateDirect3D11DeviceFromDXGIDevice @16
+    CreateDirect3D11SurfaceFromDXGISurface  = VSTC_Tramp_CreateDirect3D11SurfaceFromDXGISurface @17
+    D3D11CoreCreateDevice                   = VSTC_Tramp_D3D11CoreCreateDevice               @18
+    D3D11CoreCreateLayeredDevice            = VSTC_Tramp_D3D11CoreCreateLayeredDevice        @19
+    D3D11CoreGetLayeredDeviceSize           = VSTC_Tramp_D3D11CoreGetLayeredDeviceSize       @20
+    D3D11CoreRegisterLayers                 = VSTC_Tramp_D3D11CoreRegisterLayers             @21
+    D3D11On12CreateDevice                   = VSTC_Tramp_D3D11On12CreateDevice               @24
+    D3DKMTCreateAllocation                  = VSTC_Tramp_D3DKMTCreateAllocation              @25
+    D3DKMTCreateContext                     = VSTC_Tramp_D3DKMTCreateContext                 @26
+    D3DKMTCreateDevice                      = VSTC_Tramp_D3DKMTCreateDevice                  @27
+    D3DKMTCreateSynchronizationObject       = VSTC_Tramp_D3DKMTCreateSynchronizationObject   @28
+    D3DKMTEscape                            = VSTC_Tramp_D3DKMTEscape                        @29
+    D3DKMTGetContextSchedulingPriority      = VSTC_Tramp_D3DKMTGetContextSchedulingPriority  @30
+    D3DKMTGetDeviceState                    = VSTC_Tramp_D3DKMTGetDeviceState                @31
+    D3DKMTGetDisplayModeList                = VSTC_Tramp_D3DKMTGetDisplayModeList            @32
+    D3DKMTGetMultisampleMethodList          = VSTC_Tramp_D3DKMTGetMultisampleMethodList      @33
+    D3DKMTGetRuntimeData                    = VSTC_Tramp_D3DKMTGetRuntimeData                @34
+    D3DKMTGetSharedPrimaryHandle            = VSTC_Tramp_D3DKMTGetSharedPrimaryHandle        @35
+    D3DKMTLock                              = VSTC_Tramp_D3DKMTLock                          @36
+    D3DKMTOpenAdapterFromHdc                = VSTC_Tramp_D3DKMTOpenAdapterFromHdc            @37
+    D3DKMTOpenResource                      = VSTC_Tramp_D3DKMTOpenResource                  @38
+    D3DKMTQueryAllocationResidency          = VSTC_Tramp_D3DKMTQueryAllocationResidency      @39
+    D3DKMTQueryResourceInfo                 = VSTC_Tramp_D3DKMTQueryResourceInfo             @40
+    D3DKMTRender                            = VSTC_Tramp_D3DKMTRender                        @41
+    D3DKMTSetAllocationPriority             = VSTC_Tramp_D3DKMTSetAllocationPriority         @42
+    D3DKMTSetContextSchedulingPriority      = VSTC_Tramp_D3DKMTSetContextSchedulingPriority  @43
+    D3DKMTSetDisplayMode                    = VSTC_Tramp_D3DKMTSetDisplayMode                @44
+    D3DKMTSetGammaRamp                      = VSTC_Tramp_D3DKMTSetGammaRamp                  @45
+    D3DKMTSetVidPnSourceOwner               = VSTC_Tramp_D3DKMTSetVidPnSourceOwner           @46
+    D3DKMTWaitForVerticalBlankEvent         = VSTC_Tramp_D3DKMTWaitForVerticalBlankEvent     @47
+    D3DPerformance_BeginEvent               = VSTC_Tramp_D3DPerformance_BeginEvent           @48
+    D3DPerformance_EndEvent                 = VSTC_Tramp_D3DPerformance_EndEvent             @49
+    D3DPerformance_GetStatus                = VSTC_Tramp_D3DPerformance_GetStatus            @50
+    D3DPerformance_SetMarker                = VSTC_Tramp_D3DPerformance_SetMarker            @51

@@ -1,0 +1,31 @@
+# Build & IDE artifacts
+/build/
+/out/
+/.vs/
+/.vscode/
+CMakeUserPresets.json
+CMakeSettings.json
+*.user
+
+# Compiled binaries & debug symbols
+*.dll
+*.exe
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.obj
+*.res
+*.tlog
+
+# Runtime logs, dumps & huge cold archives
+VStream-NTC.log
+VStream-NTC-crash.dmp
+VStream-NTC.ini
+vstc_dump/
+*.ntcpak
+*.dds
+*.dmp
+
+# Optional external NVIDIA RTXNTC SDK (user-supplied if needed)
+/third_party/RTXNTC/

@@ -1,0 +1,30 @@
+# VStream-NTC Runtime Configuration Example
+# Rename to VStream-NTC.ini and place beside d3d11.dll.
+# Matching VSTC_* environment variables override values set here.
+
+# Cold asset archive & optional official libntc runtime DLL paths
+# pak=vstream_assets.ntcpak
+# libntc=libntc.dll
+
+# Backend mode: auto | nodx12 | dx12 (auto selects nodx12)
+backend=auto
+gpu_backend=true
+
+# Write-back channel & cold codec: auto | a | b, auto | neural | lz4
+channel=auto
+codec=auto
+
+# Per-frame upload & TDR guardrails
+frame_budget_mb=16
+gpu_budget_ms=2.5
+
+# Mip1 (single-mip immutable) management & promotion limits
+manage_mip1=true
+mip1_min_dim=2048
+max_promote_dim=4096
+lz4_ram_max_mb=2048
+
+# Runtime texture dumper (can also toggle in-game with F9)
+dump=false
+# dump_dir=vstc_dump
+dump_max_mb=2048
