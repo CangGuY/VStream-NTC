@@ -4,6 +4,13 @@
 
 **中文** | [English](README_EN.md)
 
+> **版本说明**：当前 `main` 分支为 **Microsoft Flight Simulator 2020** 版本；如需 **DCS World** 版本，请切换至 [`dcs`](https://github.com/CangGuY/VStream-NTC/tree/dcs) 分支并下载 [`v0.1.0-dcs`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0-dcs) Release（两个版本的二进制文件请勿混用）。
+>
+> | 版本 | 分支 | 对应 Release | 说明 |
+> | --- | --- | --- | --- |
+> | **MSFS 2020（当前）** | `main` | [`v0.1.0 (MSFS 2020)`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0) | 面向 Microsoft Flight Simulator 2020（通用 DX11 版） |
+> | **DCS World** | [`dcs`](https://github.com/CangGuY/VStream-NTC/tree/dcs) | [`v0.1.0-dcs (DCS World)`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0-dcs) | 面向 DCS World（MT & ST，含辅助进程旁路、ZIP 离线打包等适配） |
+
 面向 DirectX 11 游戏（如 Microsoft Flight Simulator）的 **`d3d11.dll` 代理层显存虚拟化与冷热分级流式引擎**。通过在运行期透明剥离大型 BCn 纹理的 `Mip 0`（并对大尺寸 `MipLevels == 1` 静态纹理进行冷态降采样），将完整纹理数据压缩存放于系统内存 LZ4 缓存或内存映射的 `.ntcpak` 离线冷库中，并在显存高水位压力下配合延迟释放与滞回锁按 LRU 动态升阶/淘汰，从而在低显存显卡（如 4 GB VRAM）上显著降低常驻显存占用。
 
 ---

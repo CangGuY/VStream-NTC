@@ -4,6 +4,13 @@
 
 [中文](README.md) | **English**
 
+> **Edition Notice**: The current `main` branch is for **Microsoft Flight Simulator 2020**. For **DCS World**, switch to the [`dcs`](https://github.com/CangGuY/VStream-NTC/tree/dcs) branch and download the [`v0.1.0-dcs`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0-dcs) Release (do not mix binaries between the two editions).
+>
+> | Edition | Branch | Release | Notes |
+> | --- | --- | --- | --- |
+> | **MSFS 2020 (Current)** | `main` | [`v0.1.0 (MSFS 2020)`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0) | For Microsoft Flight Simulator 2020 (general DX11 edition) |
+> | **DCS World** | [`dcs`](https://github.com/CangGuY/VStream-NTC/tree/dcs) | [`v0.1.0-dcs (DCS World)`](https://github.com/CangGuY/VStream-NTC/releases/tag/v0.1.0-dcs) | For DCS World (MT & ST, with helper-process bypass, ZIP offline packer, etc.) |
+
 A **`d3d11.dll` proxy-layer VRAM virtualization and cold/hot tiered texture streaming engine** designed for DirectX 11 games (such as Microsoft Flight Simulator). By transparently stripping `Mip 0` from large BCn textures at runtime (and generating cold downsampled bases for oversized static `MipLevels == 1` textures), full-resolution texture data is stored compressed in a system-RAM LZ4 cache or a memory-mapped `.ntcpak` offline cold archive. Under high VRAM pressure, textures are dynamically promoted and evicted via LRU with hysteresis locking and safe deferred release, significantly reducing resident VRAM footprint on low-VRAM GPUs (e.g., 4 GB VRAM).
 
 ---
