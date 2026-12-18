@@ -18,6 +18,7 @@
 #endif
 #include <Windows.h>
 #include <d3d11_4.h>
+#include <d3d10_1.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 
@@ -791,7 +792,7 @@ int RunBc2Bc4Child() {
         pd.Usage = D3D11_USAGE_DEFAULT; pd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         std::vector<uint32_t> fill(4096u * 4096u, 0xFF0000FFu);
         D3D11_SUBRESOURCE_DATA pinit{fill.data(), 4096u * 4u, 0u};
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 10; ++k) {
             ID3D11Texture2D* pt = nullptr;
             if (SUCCEEDED(dev->CreateTexture2D(&pd, &pinit, &pt)) && pt) {
                 pressure_texs.push_back(pt);
@@ -1069,7 +1070,7 @@ int RunMip1DownsampleChild() {
         pd.Usage = D3D11_USAGE_DEFAULT; pd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         std::vector<uint32_t> fill(4096u * 4096u, 0xFF0000FFu);
         D3D11_SUBRESOURCE_DATA pinit{fill.data(), 4096u * 4u, 0u};
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 10; ++k) {
             ID3D11Texture2D* pt = nullptr;
             if (SUCCEEDED(dev->CreateTexture2D(&pd, &pinit, &pt)) && pt) {
                 pressure_texs.push_back(pt);
@@ -1599,6 +1600,195 @@ int RunDefCtxEvictStressChild() {
     return (def_binds.load() > 100ull && dbg_err == 0) ? 0 : 17;
 }
 
+// Test 17: DCS World DX11 startup pattern:
+//   CreateDXGIFactory1 -> EnumAdapters1 -> D3D11CreateDevice(adapter, UNKNOWN)
+//   -> CreateSwapChain(IDXGIDevice*, ...) -> QI(IDXGISwapChain1)->Present(0, 0)
+//   + rectangular 2048x512 BC1 texture Cold(RED) -> Hot(GREEN) promotion + DbgErr=0.
+int RunDcsDxgiRectChild() {
+    HWND hwnd = CreateHiddenWindow();
+    if (!hwnd) return 1;
+
+    IDXGIFactory1* fac1 = nullptr;
+    if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac1))) || !fac1) {
+        ::DestroyWindow(hwnd);
+        return 2;
+    }
+    IDXGIAdapter1* adp = nullptr;
+    if (FAILED(fac1->EnumAdapters1(0, &adp)) || !adp) {
+        fac1->Release();
+        ::DestroyWindow(hwnd);
+        return 3;
+    }
+
+    ID3D11Device*        dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL    fl  = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = ::D3D11CreateDevice(
+        adp, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+        &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (FAILED(hr)) {
+        hr = ::D3D11CreateDevice(
+            adp, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+            &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    }
+    adp->Release();
+    if (FAILED(hr) || !dev || !ctx) {
+        fac1->Release();
+        ::DestroyWindow(hwnd);
+        return 4;
+    }
+
+    // Pass IDXGIDevice* (different pointer than DeviceProxy*) into CreateSwapChain
+    IDXGIDevice* dxgi_dev = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) || !dxgi_dev) {
+        ctx->Release(); dev->Release(); fac1->Release(); ::DestroyWindow(hwnd);
+        return 5;
+    }
+
+    DXGI_SWAP_CHAIN_DESC scd{};
+    scd.BufferCount       = 2;
+    scd.BufferDesc.Width  = kWidth;
+    scd.BufferDesc.Height = kHeight;
+    scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.OutputWindow      = hwnd;
+    scd.SampleDesc.Count  = 1;
+    scd.Windowed          = TRUE;
+    scd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+
+    IDXGISwapChain* sc = nullptr;
+    hr = fac1->CreateSwapChain(dxgi_dev, &scd, &sc);
+    dxgi_dev->Release();
+    fac1->Release();
+    if (FAILED(hr) || !sc) {
+        ctx->Release(); dev->Release(); ::DestroyWindow(hwnd);
+        return 6;
+    }
+
+    // Verify DCS/DLSS/VR-critical forwarded QueryInterface paths on DeviceProxy & ContextProxy
+    ID3D10Multithread* mt10 = nullptr;
+    const bool ok_mt10 = SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt10))) && mt10 != nullptr;
+    if (mt10) mt10->Release();
+    ID3DUserDefinedAnnotation* uda = nullptr;
+    const bool ok_uda = SUCCEEDED(ctx->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), reinterpret_cast<void**>(&uda))) && uda != nullptr;
+    if (uda) uda->Release();
+
+    // Query unwrapped IDXGISwapChain1 and drive frames via IDXGISwapChain::Present(0, 0)
+    IDXGISwapChain1* sc1 = nullptr;
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) || !sc1) {
+        sc->Release(); ctx->Release(); dev->Release(); ::DestroyWindow(hwnd);
+        return 7;
+    }
+
+    ID3D11Texture2D* bb = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    sc1->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb));
+    dev->CreateRenderTargetView(bb, nullptr, &rtv);
+    bb->Release();
+
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader*  ps = nullptr;
+    if (!CompileShaders(dev, &vs, &ps)) return 8;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    ID3D11SamplerState* samp = nullptr;
+    dev->CreateSamplerState(&sd, &samp);
+
+    D3D11_TEXTURE2D_DESC read_desc{};
+    read_desc.Width = kWidth; read_desc.Height = kHeight;
+    read_desc.MipLevels = 1; read_desc.ArraySize = 1;
+    read_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    read_desc.SampleDesc.Count = 1;
+    read_desc.Usage = D3D11_USAGE_STAGING;
+    read_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D* staging = nullptr;
+    dev->CreateTexture2D(&read_desc, nullptr, &staging);
+
+    // Rectangular 2048x512 BC1_UNORM (DCS aircraft/cockpit aspect ratio)
+    constexpr UINT kRectW = 2048, kRectH = 512, kRectMips = 12;
+    std::vector<std::vector<uint8_t>> mips(kRectMips);
+    D3D11_SUBRESOURCE_DATA init[kRectMips]{};
+    for (UINT m = 0; m < kRectMips; ++m) {
+        const UINT mw = std::max(1u, kRectW >> m);
+        const UINT mh = std::max(1u, kRectH >> m);
+        mips[m] = MakeSolidBC1Mip(mw, mh, (m == 0) ? kRGB565Green : kRGB565Red);
+        init[m].pSysMem     = mips[m].data();
+        init[m].SysMemPitch = std::max(1u, (mw + 3u) / 4u) * 8u;
+    }
+    D3D11_TEXTURE2D_DESC tdesc{};
+    tdesc.Width = kRectW; tdesc.Height = kRectH;
+    tdesc.MipLevels = kRectMips; tdesc.ArraySize = 1;
+    tdesc.Format = DXGI_FORMAT_BC1_UNORM;
+    tdesc.SampleDesc.Count = 1;
+    tdesc.Usage = D3D11_USAGE_DEFAULT;
+    tdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(dev->CreateTexture2D(&tdesc, init, &tex)) || !tex ||
+        FAILED(dev->CreateShaderResourceView(tex, nullptr, &srv)) || !srv)
+    {
+        return 9;
+    }
+    tex->Release();
+
+    D3D11_VIEWPORT vp{0.f, 0.f, static_cast<float>(kWidth), static_cast<float>(kHeight), 0.f, 1.f};
+    const float clear_col[4] = {0.f, 0.f, 0.f, 1.f};
+    bool saw_cold = false;
+    bool saw_hot  = false;
+    for (int f = 0; f < 40; ++f) {
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->RSSetViewports(1, &vp);
+        ctx->ClearRenderTargetView(rtv, clear_col);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetInputLayout(nullptr);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->PSSetSamplers(0, 1, &samp);
+        ctx->PSSetShaderResources(0, 1, &srv);
+        ctx->Draw(3, 0);
+
+        const uint32_t px = ReadCenterPixelRGBA(dev, ctx, sc1, staging);
+        if (f == 0) saw_cold = IsRed(px);
+        if (IsGreen(px)) {
+            saw_hot = true;
+            break;
+        }
+        sc1->Present(0, 0);
+        ::Sleep(8);
+    }
+
+    srv->Release();
+    for (int f = 0; f < 12; ++f) sc1->Present(0, 0);
+    staging->Release(); samp->Release(); ps->Release(); vs->Release(); rtv->Release();
+
+    UINT64 dbg_err = 0;
+    ID3D11InfoQueue* iq = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&iq))) && iq) {
+        for (UINT64 i = 0; i < iq->GetNumStoredMessages(); ++i) {
+            SIZE_T len = 0; iq->GetMessage(i, nullptr, &len);
+            std::vector<uint8_t> buf(len);
+            auto* m = reinterpret_cast<D3D11_MESSAGE*>(buf.data());
+            if (SUCCEEDED(iq->GetMessage(i, m, &len)) &&
+                (m->Severity == D3D11_MESSAGE_SEVERITY_ERROR || m->Severity == D3D11_MESSAGE_SEVERITY_CORRUPTION))
+            {
+                ++dbg_err;
+                std::fprintf(stderr, "[Child D3D11 ERR] %s\n", m->pDescription);
+            }
+        }
+        iq->Release();
+    }
+
+    sc1->Release(); sc->Release(); ctx->Release(); dev->Release();
+    ::DestroyWindow(hwnd);
+    std::printf("[Child --child-dcs-dxgi-rect] cold=%d hot=%d qi=(mt10:%d,uda:%d) DbgErr=%llu\n",
+                saw_cold ? 1 : 0, saw_hot ? 1 : 0, ok_mt10 ? 1 : 0, ok_uda ? 1 : 0, dbg_err);
+    std::fflush(stdout);
+    return (saw_cold && saw_hot && ok_mt10 && ok_uda && dbg_err == 0) ? 0 : 18;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1616,6 +1806,9 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--child-defctx-evict-stress") == 0) {
         return RunDefCtxEvictStressChild();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--child-dcs-dxgi-rect") == 0) {
+        return RunDcsDxgiRectChild();
     }
     if (argc >= 2 && std::strncmp(argv[1], "--child-", 8) == 0) {
         return RunPhase23Child(argv[1]);
@@ -2517,6 +2710,13 @@ int main(int argc, char** argv) {
     ::SetEnvironmentVariableW(L"VSTC_FRAME_BUDGET_MB", nullptr);
     ::SetEnvironmentVariableW(L"VSTC_BACKEND", nullptr);
 
-    std::printf("[Result] Test13..Test16 (8K cap, NoDx12 PakHit, 10x DefCtx Evict+TrimPools 230f stress) ALL PASSED!\n");
+    // Test 17: DCS World DX11 CreateSwapChain(IDXGIDevice*) + QI(SwapChain1)->Present + 2048x512 rect texture
+    ::SetEnvironmentVariableW(L"VSTC_PAK", L"");
+    ::SetEnvironmentVariableW(L"VSTC_BACKEND", L"nodx12");
+    VSTC_CHECK(RunProcessAndWait(L"\"" + std::wstring(exe_buf) + L"\" --child-dcs-dxgi-rect", 60000) == 0,
+               "Test 17 DCS DXGI+Rect2048x512 child failed");
+    ::SetEnvironmentVariableW(L"VSTC_BACKEND", nullptr);
+
+    std::printf("[Result] Test13..Test17 (8K cap, NoDx12 PakHit, 10x DefCtx stress, DCS DXGI+Rect2048x512) ALL PASSED!\n");
     return 0;
 }

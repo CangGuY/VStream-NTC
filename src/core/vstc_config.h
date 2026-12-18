@@ -7,8 +7,11 @@
 namespace vstc::config {
 
 // ── Texture filtering criteria (CreateTexture2D gate) ─────────────
-inline constexpr uint32_t kMinManagedWidth      = 1024;
-inline constexpr uint32_t kMinManagedHeight     = 1024;
+//    Allows rectangular cockpit/airframe/terrain BCn textures common in DCS
+//    (e.g. 4096x1024, 2048x512, 1024x512) while skipping <=512x512 icons/decals.
+inline constexpr uint32_t kMinManagedWidth      = 512;
+inline constexpr uint32_t kMinManagedHeight     = 512;
+inline constexpr uint32_t kMinManagedLongEdge   = 1024;
 inline constexpr uint32_t kMinMipLevels         = 2;   // Need ≥2 so stripping Mip0 leaves ≥1
 inline constexpr uint32_t kDefaultMip1MinDim    = 2048; // Default min max(W,H) for mips=1 management
 inline constexpr uint32_t kRequiredArraySize    = 1;    // No texture arrays
@@ -42,7 +45,7 @@ inline constexpr uint32_t kPinnedPoolTotalBytes    = 64u * 1024 * 1024; // 64 MB
 inline constexpr uint32_t kPinnedSlotBytes         = 16u * 1024 * 1024; // 16 MB (fits 4K BC7)
 inline constexpr uint32_t kPinnedSlotCount         = kPinnedPoolTotalBytes / kPinnedSlotBytes;
 inline constexpr uint32_t kStagingPoolTotalBytes   = 64u * 1024 * 1024; // 64 MB budget cap
-inline constexpr uint32_t kMaxSingleMipSliceBytes  = 64u * 1024 * 1024; // Up to 8K BC2/BC7 (64 MB) for mips=1
+inline constexpr uint32_t kMaxSingleMipSliceBytes  = 128u * 1024 * 1024; // Up to 8K×16K BC3 (128 MB) & 8K BC2/BC7 (64 MB)
 inline constexpr uint64_t kDefaultLz4RamBudgetBytes = 2048ull * 1024 * 1024; // 2048 MB RAM cap for cold LZ4
 
 // ── Deferred release ──────────────────────────────────────────────

@@ -1,30 +1,30 @@
-# VStream-NTC Runtime Configuration Example
-# Rename to VStream-NTC.ini and place beside d3d11.dll.
-# Matching VSTC_* environment variables override values set here.
+# VStream-NTC for DCS World — Runtime Configuration
+# Place alongside d3d11.dll inside BOTH:
+#   <DCS World>\bin\VStream-NTC.ini
+#   <DCS World>\bin-mt\VStream-NTC.ini
+# Relative paths are resolved relative to the directory containing d3d11.dll.
 
-# Cold asset archive & optional official libntc runtime DLL paths
-# pak=vstream_assets.ntcpak
-# libntc=libntc.dll
+# Recommended for DCS World on 4-8 GB GPUs (zero extra DX12 VRAM pool, zero TDR risk with DLSS/VR):
+backend = nodx12
 
-# Backend mode: auto | nodx12 | dx12 (auto selects nodx12)
-backend=auto
-gpu_backend=true
+# Offline compressed asset pack built by vstc_packer.exe --dcs ...
+# For bin-mt\VStream-NTC.ini, set: pak = ..\bin\vstream_assets.ntcpak
+pak = vstream_assets.ntcpak
 
-# Write-back channel & cold codec: auto | a | b, auto | neural | lz4
-channel=auto
-codec=auto
+# Dynamic downsample management for single-mip (mips=1) large static textures:
+manage_mip1 = true
+mip1_min_dim = 2048
 
-# Per-frame upload & TDR guardrails
-frame_budget_mb=16
-gpu_budget_ms=2.5
+# Cap maximum full-res promotion dimension (keeps 8K textures safely at 4K/2K cold unless raised to 8192):
+max_promote_dim = 4096
 
-# Mip1 (single-mip immutable) management & promotion limits
-manage_mip1=true
-mip1_min_dim=2048
-max_promote_dim=4096
-lz4_ram_max_mb=2048
+# System-RAM cap for Tier 2 LZ4 Mip-0 cold cache (MB):
+lz4_ram_max_mb = 2048
 
-# Runtime texture dumper (can also toggle in-game with F9)
-dump=false
-# dump_dir=vstc_dump
-dump_max_mb=2048
+# Per-frame upload & GPU codec guardrails:
+frame_budget_mb = 16
+gpu_budget_ms = 2.5
+
+# Optional live texture dump (disabled by default):
+dump = false
+dump_max_mb = 2048

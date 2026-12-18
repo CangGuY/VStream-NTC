@@ -23,6 +23,7 @@
 #include "core/vstc_settings.h"
 #include "dump/dds_io.h"
 #include "dump/texture_dumper.h"
+#include "entry/process_filter.h"
 #include "gpu/dx12_compute_backend.h"
 #include "hash/texture_fingerprint.h"
 #include "manager/deferred_release.h"
@@ -31,6 +32,7 @@
 #include "manager/texture_registry.h"
 #include "pak/ntcpak_archive.h"
 #include "pak/ntcpak_builder.h"
+#include "pak/zip_reader.h"
 #include "streaming/spsc_ring.h"
 
 namespace {
@@ -595,10 +597,30 @@ int TestNeuralLatentCodecAndNtcPakMmap() {
                "Pak mmap lookup 0 failed");
     TEST_CHECK(!arc.Lookup(0xDEADDEADDEADDEADULL, res), "Unknown fp should miss");
     arc.Unmount();
+
+    NtcPakArchive arc_nommap;
+    TEST_CHECK(arc_nommap.Mount(pak_path.wstring(), /*map_payloads=*/false),
+               "NtcPakArchive::Mount(map_payloads=false) failed");
+    TEST_CHECK(arc_nommap.IsMounted() && !arc_nommap.IsPayloadMapped() &&
+               arc_nommap.MappedBytes() == 0 && arc_nommap.IndexBytes() > 0,
+               "No-mmap archive state mismatch");
+    NtcPakLookupResult res2{};
+    TEST_CHECK(arc_nommap.Lookup(0xAAAABBBBCCCCDDDDULL, res2) &&
+               res2.entry != nullptr && res2.payload == nullptr &&
+               res2.payload_size == vnl_payload.size(),
+               "No-mmap lookup 0 mismatch");
+    std::vector<uint8_t> read_scratch;
+    const uint8_t* read_ptr = nullptr;
+    TEST_CHECK(arc_nommap.ReadPayload(*res2.entry, read_scratch, read_ptr) &&
+               read_ptr != nullptr &&
+               std::memcmp(read_ptr, vnl_payload.data(), vnl_payload.size()) == 0,
+               "No-mmap ReadPayload verify failed");
+    arc_nommap.Unmount();
+
     std::error_code ec;
     fs::remove(pak_path, ec);
 
-    std::printf("[Unit] NeuralLatentCodec (ratio=%.2fx) + .ntcpak mmap O(1) lookup test PASSED\n",
+    std::printf("[Unit] NeuralLatentCodec (ratio=%.2fx) + .ntcpak mmap/no-mmap O(1) lookup & ReadPayload test PASSED\n",
                 static_cast<double>(bc7.size()) / static_cast<double>(vnl_payload.size()));
     return 0;
 }
@@ -965,11 +987,17 @@ int TestSettingsMip1AndRealNtcPak() {
     ::SetEnvironmentVariableW(L"VSTC_MIP1_MIN_DIM", nullptr);
     ::SetEnvironmentVariableW(L"VSTC_MAX_PROMOTE_DIM", nullptr);
     ::SetEnvironmentVariableW(L"VSTC_BACKEND", nullptr);
+    ::SetEnvironmentVariableW(L"VSTC_PAK_MMAP", nullptr);
+    ::SetEnvironmentVariableW(L"VSTC_PURGE_TERRAIN_CACHE", nullptr);
     const RuntimeSettings def_cfg = LoadRuntimeSettings();
     TEST_CHECK(def_cfg.mip1_min_dim == 2048u, "Default mip1_min_dim must be 2048");
     TEST_CHECK(def_cfg.max_promote_dim == 4096u, "Default max_promote_dim must be 4096");
-    TEST_CHECK(bcn::SliceSize(DXGI_FORMAT_BC2_TYPELESS, 8192u, 8192u) == config::kMaxSingleMipSliceBytes,
-               "8192x8192 BC2 Mip 0 must fit kMaxSingleMipSliceBytes (64 MB)");
+    TEST_CHECK(!def_cfg.pak_mmap, "Default pak_mmap must be false");
+    TEST_CHECK(def_cfg.purge_terrain_cache, "Default purge_terrain_cache must be true");
+    TEST_CHECK(bcn::SliceSize(DXGI_FORMAT_BC2_TYPELESS, 8192u, 8192u) <= config::kMaxSingleMipSliceBytes,
+               "8192x8192 BC2 Mip 0 must fit kMaxSingleMipSliceBytes");
+    TEST_CHECK(bcn::SliceSize(DXGI_FORMAT_BC3_UNORM, 8192u, 16384u) <= config::kMaxSingleMipSliceBytes,
+               "8192x16384 BC3 Mip 0 (DCS atlas) must fit kMaxSingleMipSliceBytes (128 MB)");
 
     ::SetEnvironmentVariableW(L"VSTC_MIP1_MIN_DIM", L"1024");
     ::SetEnvironmentVariableW(L"VSTC_MAX_PROMOTE_DIM", L"8192");
@@ -1089,6 +1117,224 @@ int TestSettingsMip1AndRealNtcPak() {
     return 0;
 }
 
+int TestDcsProcessFilterRectGateAndZipReader() {
+    using namespace vstc;
+    using namespace vstc::entry;
+
+    // 1. DCS helper process bypass & caller module filter
+    TEST_CHECK(ShouldBypassProcessName(L"E:\\DCS World\\bin\\edCefRenderProcess.exe"), "CEF render must bypass");
+    TEST_CHECK(ShouldBypassProcessName(L"E:\\DCS World\\bin\\edCefCrashpadProcess.exe"), "CEF crashpad must bypass");
+    TEST_CHECK(ShouldBypassProcessName(L"E:\\DCS World\\bin\\DCS_updater.exe"), "DCS updater must bypass");
+    TEST_CHECK(ShouldBypassProcessName(L"E:\\DCS World\\bin\\edm_tool.exe"), "edm_tool must bypass");
+    TEST_CHECK(!ShouldBypassProcessName(L"E:\\DCS World\\bin\\DCS.exe"), "DCS.exe must be active");
+    TEST_CHECK(!ShouldBypassProcessName(L"E:\\DCS World\\bin-mt\\DCS.exe"), "DCS bin-mt must be active");
+    TEST_CHECK(!ShouldBypassProcessName(L"E:\\DCS World\\bin\\ModelViewer2.exe"), "ModelViewer2 must be active");
+    TEST_CHECK(!ShouldBypassProcessName(L"C:\\Test\\DCS.exe", L"dcs.exe, modelviewer2.exe"), "allowlist match");
+    TEST_CHECK(ShouldBypassProcessName(L"C:\\Test\\Other.exe", L"dcs.exe, modelviewer2.exe"), "allowlist reject");
+
+    TEST_CHECK(IsAuxiliaryCallerModuleName(L"E:\\DCS World\\bin\\libcef.dll"), "libcef must be aux");
+    TEST_CHECK(IsAuxiliaryCallerModuleName(L"E:\\DCS World\\bin\\edWebviewBrowser.dll"), "edWebviewBrowser must be aux");
+    TEST_CHECK(IsAuxiliaryCallerModuleName(L"C:\\Windows\\System32\\d3d10warp.dll"), "WARP must be aux");
+    TEST_CHECK(!IsAuxiliaryCallerModuleName(L"E:\\DCS World\\bin\\dx11backend.dll"), "dx11backend must be primary");
+
+    // 2. Rectangular DCS DDS memory parser & synthetic Store ZIP verification
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / L"vstc_dcs_zip_ut";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    D3D11_TEXTURE2D_DESC rdesc{};
+    rdesc.Width            = 2048;
+    rdesc.Height           = 512;
+    rdesc.MipLevels        = 4;
+    rdesc.ArraySize        = 1;
+    rdesc.Format           = DXGI_FORMAT_BC7_UNORM;
+    rdesc.SampleDesc.Count = 1;
+    rdesc.Usage            = D3D11_USAGE_DEFAULT;
+    rdesc.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+
+    const uint64_t chain_sz = bcn::TotalMipChainSize64(rdesc.Format, rdesc.Width, rdesc.Height, rdesc.MipLevels);
+    std::vector<uint8_t> raw_mips(static_cast<std::size_t>(chain_sz));
+    for (std::size_t i = 0; i < raw_mips.size(); ++i) {
+        raw_mips[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+
+    const fs::path dds_path = tmp_dir / L"f16_cockpit_panel.dds";
+    TEST_CHECK(WriteDDSFile(dds_path.c_str(), rdesc, raw_mips.data(), static_cast<uint32_t>(raw_mips.size())),
+               "WriteDDSFile 2048x512 failed");
+
+    std::ifstream ifs(dds_path, std::ios::binary | std::ios::ate);
+    TEST_CHECK(ifs.is_open(), "Reopen 2048x512 DDS failed");
+    const auto dds_bytes = static_cast<std::size_t>(ifs.tellg());
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> dds_file_buf(dds_bytes);
+    ifs.read(reinterpret_cast<char*>(dds_file_buf.data()), static_cast<std::streamsize>(dds_bytes));
+    ifs.close();
+
+    D3D11_TEXTURE2D_DESC parsed_hdr{};
+    uint32_t hdr_len = 0;
+    TEST_CHECK(ParseDDSHeaderFromMemory(dds_file_buf.data(), 148u, parsed_hdr, hdr_len), "ParseDDSHeaderFromMemory failed");
+    TEST_CHECK(hdr_len == 148u && parsed_hdr.Width == 2048 && parsed_hdr.Height == 512 && parsed_hdr.MipLevels == 4,
+               "Parsed rectangular DDS header mismatch");
+
+    std::vector<uint8_t> disk_m12, mem_m12, mem_m0;
+    D3D11_TEXTURE2D_DESC d1{}, d2{}, d3{};
+    TEST_CHECK(ReadDDSTopMips(dds_path.c_str(), 1u, 2u, d1, disk_m12), "ReadDDSTopMips disk failed");
+    const uint32_t s0 = bcn::SliceSize(rdesc.Format, 2048, 512);
+    const uint32_t s1 = bcn::SliceSize(rdesc.Format, 1024, 256);
+    const uint32_t s2 = bcn::SliceSize(rdesc.Format, 512, 128);
+    TEST_CHECK(ReadDDSTopMipsFromMemory(dds_file_buf.data(), hdr_len + s0 + s1 + s2, 1u, 2u, d2, mem_m12, true),
+               "ReadDDSTopMipsFromMemory partial mip12 failed");
+    TEST_CHECK(disk_m12 == mem_m12, "Disk vs Memory mip12 mismatch");
+    TEST_CHECK(ReadDDSTopMipsFromMemory(dds_file_buf.data(), hdr_len + s0, 0u, 1u, d3, mem_m0, true),
+               "ReadDDSTopMipsFromMemory partial mip0 failed");
+    TEST_CHECK(mem_m0.size() == s0 && std::memcmp(mem_m0.data(), raw_mips.data(), s0) == 0,
+               "Partial mip0 payload mismatch");
+
+    // 3. Build a minimal valid Store ZIP containing the DDS + an encrypted dummy entry
+    auto append_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&x);
+        v.insert(v.end(), p, p + 2);
+    };
+    auto append_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&x);
+        v.insert(v.end(), p, p + 4);
+    };
+    const std::string ename = "Textures/f16_panel.dds";
+    const std::string enc_name = "Textures/protected.dds";
+    std::vector<uint8_t> zip_blob;
+    const uint32_t off1 = 0;
+    append_u32(zip_blob, 0x04034B50u);
+    append_u16(zip_blob, 20); append_u16(zip_blob, 0); append_u16(zip_blob, 0); // ver, flags, method=Store
+    append_u16(zip_blob, 0);  append_u16(zip_blob, 0); append_u32(zip_blob, 0); // time, date, crc
+    append_u32(zip_blob, static_cast<uint32_t>(dds_file_buf.size()));
+    append_u32(zip_blob, static_cast<uint32_t>(dds_file_buf.size()));
+    append_u16(zip_blob, static_cast<uint16_t>(ename.size())); append_u16(zip_blob, 0);
+    zip_blob.insert(zip_blob.end(), ename.begin(), ename.end());
+    zip_blob.insert(zip_blob.end(), dds_file_buf.begin(), dds_file_buf.end());
+
+    const uint32_t cd_off = static_cast<uint32_t>(zip_blob.size());
+    // CD entry 1 (valid Store DDS)
+    append_u32(zip_blob, 0x02014B50u);
+    append_u16(zip_blob, 20); append_u16(zip_blob, 20); append_u16(zip_blob, 0); append_u16(zip_blob, 0);
+    append_u16(zip_blob, 0);  append_u16(zip_blob, 0);  append_u32(zip_blob, 0);
+    append_u32(zip_blob, static_cast<uint32_t>(dds_file_buf.size()));
+    append_u32(zip_blob, static_cast<uint32_t>(dds_file_buf.size()));
+    append_u16(zip_blob, static_cast<uint16_t>(ename.size())); append_u16(zip_blob, 0); append_u16(zip_blob, 0);
+    append_u16(zip_blob, 0); append_u16(zip_blob, 0); append_u32(zip_blob, 0); append_u32(zip_blob, off1);
+    zip_blob.insert(zip_blob.end(), ename.begin(), ename.end());
+    // CD entry 2 (encrypted DDS flag bit 0 -> must be skipped cleanly)
+    append_u32(zip_blob, 0x02014B50u);
+    append_u16(zip_blob, 20); append_u16(zip_blob, 20); append_u16(zip_blob, 1); append_u16(zip_blob, 8);
+    append_u16(zip_blob, 0);  append_u16(zip_blob, 0);  append_u32(zip_blob, 0);
+    append_u32(zip_blob, 128); append_u32(zip_blob, 256);
+    append_u16(zip_blob, static_cast<uint16_t>(enc_name.size())); append_u16(zip_blob, 0); append_u16(zip_blob, 0);
+    append_u16(zip_blob, 0); append_u16(zip_blob, 0); append_u32(zip_blob, 0); append_u32(zip_blob, off1);
+    zip_blob.insert(zip_blob.end(), enc_name.begin(), enc_name.end());
+
+    const uint32_t cd_sz = static_cast<uint32_t>(zip_blob.size()) - cd_off;
+    append_u32(zip_blob, 0x06054B50u);
+    append_u16(zip_blob, 0); append_u16(zip_blob, 0);
+    append_u16(zip_blob, 2); append_u16(zip_blob, 2);
+    append_u32(zip_blob, cd_sz); append_u32(zip_blob, cd_off); append_u16(zip_blob, 0);
+
+    const fs::path zip_path = tmp_dir / L"sample_dcs.zip";
+    {
+        std::ofstream zos(zip_path, std::ios::binary);
+        zos.write(reinterpret_cast<const char*>(zip_blob.data()), static_cast<std::streamsize>(zip_blob.size()));
+    }
+
+    std::vector<ZipDdsEntry> zentries;
+    uint32_t enc_skipped = 0;
+    TEST_CHECK(ListZipDdsEntries(zip_path.c_str(), zentries, &enc_skipped), "ListZipDdsEntries synthetic failed");
+    TEST_CHECK(zentries.size() == 1u && enc_skipped == 1u, "Synthetic ZIP entry/encrypted counts mismatch");
+    std::vector<uint8_t> extracted;
+    TEST_CHECK(ExtractZipEntryPrefix(zip_path.c_str(), zentries[0], hdr_len + s0, extracted), "ExtractZipEntryPrefix Store failed");
+    TEST_CHECK(extracted.size() == hdr_len + s0 &&
+               std::memcmp(extracted.data(), dds_file_buf.data(), hdr_len + s0) == 0,
+               "Extracted Store prefix mismatch");
+
+    // 4. Test raw Deflate (BTYPE=0 stored + BTYPE=1 fixed Huffman "Hello Hello Hello!")
+    // Stored raw deflate block: BFINAL=1, BTYPE=00 -> 0x01, LEN=5, NLEN=0xFFFA, "VSTC!"
+    const uint8_t stored_deflate[] = { 0x01, 0x05, 0x00, 0xFA, 0xFF, 'V', 'S', 'T', 'C', '!' };
+    std::vector<uint8_t> inf_out;
+    TEST_CHECK(InflateRawDeflatePrefix(stored_deflate, sizeof(stored_deflate), 16, inf_out) &&
+               inf_out.size() == 5 && std::memcmp(inf_out.data(), "VSTC!", 5) == 0,
+               "Inflate stored block failed");
+    // Fixed Huffman deflate of "ABCABCABCABC" (zlib.compressobj(9, DEFLATED, -15))
+    const uint8_t fixed_deflate[] = { 0x73, 0x74, 0x72, 0x76, 0x84, 0x21, 0x00 };
+    TEST_CHECK(InflateRawDeflatePrefix(fixed_deflate, sizeof(fixed_deflate), 64, inf_out) &&
+               inf_out.size() == 12 && std::memcmp(inf_out.data(), "ABCABCABCABC", 12) == 0,
+               "Inflate fixed Huffman + LZ77 overlap failed");
+    TEST_CHECK(InflateRawDeflatePrefix(fixed_deflate, sizeof(fixed_deflate), 5, inf_out) &&
+               inf_out.size() == 5 && std::memcmp(inf_out.data(), "ABCAB", 5) == 0,
+               "Inflate prefix early-stop failed");
+
+    // 5. Optional live test against real DCS World Deflate & ED-protected ZIPs when present
+    const fs::path real_dcs_zip = L"E:\\DCS World\\Mods\\terrains\\Caucasus\\vfstextures\\AirfieldsTextures.zip";
+    if (fs::exists(real_dcs_zip, ec)) {
+        std::vector<ZipDdsEntry> real_entries;
+        TEST_CHECK(ListZipDdsEntries(real_dcs_zip.c_str(), real_entries) && !real_entries.empty(),
+                   "Real DCS AirfieldsTextures.zip listing failed");
+        std::vector<uint8_t> probe;
+        TEST_CHECK(ExtractZipEntryPrefix(real_dcs_zip.c_str(), real_entries[0], 148u, probe),
+                   "Real DCS Deflate 148B header probe failed");
+        D3D11_TEXTURE2D_DESC dcs_d{};
+        uint32_t dcs_hl = 0;
+        TEST_CHECK(ParseDDSHeaderFromMemory(probe.data(), probe.size(), dcs_d, dcs_hl) && dcs_d.Width >= 512,
+                   "Real DCS Deflate DDS header parse failed");
+        const uint32_t dcs_s0 = bcn::SliceSize(dcs_d.Format, dcs_d.Width, dcs_d.Height);
+        std::vector<uint8_t> dcs_full_prefix, dcs_m0;
+        D3D11_TEXTURE2D_DESC dcs_d2{};
+        TEST_CHECK(ExtractZipEntryPrefix(real_dcs_zip.c_str(), real_entries[0], dcs_hl + dcs_s0, dcs_full_prefix) &&
+                   ReadDDSTopMipsFromMemory(dcs_full_prefix.data(), dcs_full_prefix.size(), 0u, 1u, dcs_d2, dcs_m0, true) &&
+                   dcs_m0.size() == dcs_s0,
+                   "Real DCS Deflate Mip0 extract failed");
+        std::printf("[Unit] Real DCS ZIP Deflate verified (%zu dds entries, sample=%ux%u mips=%u fmt=%u)\n",
+                    real_entries.size(), dcs_d.Width, dcs_d.Height, dcs_d.MipLevels, static_cast<unsigned>(dcs_d.Format));
+    }
+    const fs::path ed_protected_zip = L"E:\\DCS World\\Mods\\terrains\\Caucasus\\vfstextures\\American_Beech.zip";
+    if (fs::exists(ed_protected_zip, ec)) {
+        std::vector<ZipDdsEntry> dummy;
+        // Must not crash on ED-obfuscated archive (either returns false or extracts valid DDS safely)
+        (void)ListZipDdsEntries(ed_protected_zip.c_str(), dummy);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    std::printf("[Unit] DCS ProcessFilter + RectGate + ZIP/Deflate DDS reader PASSED\n");
+    return 0;
+}
+
+int TestCrashLogDirectAppend() {
+    namespace fs = std::filesystem;
+    HMODULE self = ::GetModuleHandleW(nullptr);
+    vstc::log::SetModuleHandle(self);
+
+    vstc::log::Log("UnitTest", "CRASH_LOG_TEST_BEFORE");
+    vstc::log::WriteCrashLogDirect("[VSTC CRASH] CRASH_LOG_TEST_DIRECT\n");
+    vstc::log::Log("UnitTest", "CRASH_LOG_TEST_AFTER");
+    vstc::log::Flush();
+
+    wchar_t exe_path[MAX_PATH]{};
+    const DWORD len = ::GetModuleFileNameW(self, exe_path, MAX_PATH);
+    TEST_CHECK(len > 0 && len < MAX_PATH, "GetModuleFileNameW failed");
+    const fs::path log_path = fs::path(exe_path).parent_path() / L"VStream-NTC.log";
+
+    std::ifstream ifs(log_path, std::ios::binary);
+    TEST_CHECK(ifs.is_open(), "Failed to open VStream-NTC.log for verification");
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+    const std::size_t p1 = content.find("CRASH_LOG_TEST_BEFORE");
+    const std::size_t p2 = content.find("CRASH_LOG_TEST_DIRECT");
+    const std::size_t p3 = content.find("CRASH_LOG_TEST_AFTER");
+    TEST_CHECK(p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos,
+               "Missing log marker in VStream-NTC.log");
+    TEST_CHECK(p1 < p2 && p2 < p3, "Crash log markers out of order");
+    std::printf("[Unit] CrashLogDirectAppend PASSED\n");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1103,6 +1349,8 @@ int main() {
     if (TestNoDx12CpuFastDecoderAndDownsampler() != 0)      return 1;
     if (TestDX12ComputeNeuralAndBCnParity() != 0)           return 1;
     if (TestSettingsMip1AndRealNtcPak() != 0)               return 1;
+    if (TestDcsProcessFilterRectGateAndZipReader() != 0)    return 1;
+    if (TestCrashLogDirectAppend() != 0)                    return 1;
     std::printf("[Unit] ALL UNIT TESTS PASSED!\n");
     return 0;
 }

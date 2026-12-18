@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include <d3d10.h>
 #include <d3d11_4.h>
 
 #include "core/bcn_utils.h"
@@ -240,32 +241,44 @@ HRESULT STDMETHODCALLTYPE ContextProxy::QueryInterface(REFIID riid, void** ppv) 
         *ppv = static_cast<ID3D11DeviceContext*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11DeviceContext1) && real1_) {
+    if (riid == __uuidof(ID3D11DeviceContext1)) {
+        if (!real1_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef();
         *ppv = static_cast<ID3D11DeviceContext1*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11DeviceContext2) && real2_) {
+    if (riid == __uuidof(ID3D11DeviceContext2)) {
+        if (!real2_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef();
         *ppv = static_cast<ID3D11DeviceContext2*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11DeviceContext3) && real3_) {
+    if (riid == __uuidof(ID3D11DeviceContext3)) {
+        if (!real3_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef();
         *ppv = static_cast<ID3D11DeviceContext3*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11DeviceContext4) && real4_) {
+    if (riid == __uuidof(ID3D11DeviceContext4)) {
+        if (!real4_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef();
         *ppv = static_cast<ID3D11DeviceContext4*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11Multithread)) {
+    if (riid == __uuidof(ID3D11Multithread)         ||
+        riid == __uuidof(ID3D10Multithread)         ||
+        riid == __uuidof(ID3DUserDefinedAnnotation) ||
+        riid == __uuidof(ID3D11VideoContext))
+    {
         return real_->QueryInterface(riid, ppv);
     }
-    vstc::log::LogUnhandledIID("ContextProxy", riid);
-    *ppv = nullptr;
-    return E_NOINTERFACE;
+
+    // Forward private driver interfaces (NVIDIA DLSS / NGX / NVAPI / OpenVR) to real context.
+    const HRESULT hr = real_->QueryInterface(riid, ppv);
+    if (SUCCEEDED(hr)) {
+        vstc::log::LogUnhandledIID("ContextProxy(fwd)", riid);
+    }
+    return hr;
 }
 
 ULONG STDMETHODCALLTYPE ContextProxy::AddRef() {

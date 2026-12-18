@@ -1,10 +1,12 @@
 // ═══════════════════════════════════════════════════════════════════
-//  VStream-NTC  –  Offline Cold Archive Packer (vstc_packer.exe)
+//  VStream-NTC-DCS  –  Offline Cold Archive Packer (vstc_packer.exe)
 // ═══════════════════════════════════════════════════════════════════
 //
-//  Recursively scans dumped `.dds` files or MSFS `Community` folders,
-//  parses DX9 FourCC & DX10 DDS headers, aligns XXH3_64bits asset
-//  fingerprints via normalized format family + compact RowPitch rows,
+//  Recursively scans loose `.dds` files AND `.dds` entries inside
+//  `.zip` archives (DCS World `Mods/aircraft`, `Mods/terrains`,
+//  `Bazar/World/textures`, `CoreMods`, `Saved Games/DCS/Liveries`,
+//  or dumped/Community folders), parses DX9 FourCC & DX10 DDS headers,
+//  aligns XXH3_64bits asset fingerprints via normalized format family,
 //  deduplicates assets, and multi-threaded compresses Mip 0 into a
 //  memory-mappable 64-bit `.ntcpak` archive via StreamingNtcPakWriter.
 //
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -45,6 +48,7 @@
 #include "pak/ntcpak_archive.h"
 #include "pak/ntcpak_builder.h"
 #include "pak/ntcpak_format.h"
+#include "pak/zip_reader.h"
 
 namespace fs = std::filesystem;
 
@@ -57,6 +61,13 @@ std::wstring Utf8ToWide(const std::string& s) {
     std::wstring w(static_cast<std::size_t>(n), L'\0');
     ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::wstring ToLowerWide(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
 }
 
 struct ManifestRecord {
@@ -124,8 +135,12 @@ std::vector<ManifestRecord> ParseManifestJson(const fs::path& manifest_path) {
 
 // Match runtime ClassifyTexture2D gating criteria exactly so cold archive stores only manageable assets.
 bool IsManagedCandidateDesc(const D3D11_TEXTURE2D_DESC& d) noexcept {
-    if (d.Width < vstc::config::kMinManagedWidth || d.Height < vstc::config::kMinManagedHeight)
+    if (d.Width < vstc::config::kMinManagedWidth ||
+        d.Height < vstc::config::kMinManagedHeight ||
+        std::max(d.Width, d.Height) < vstc::config::kMinManagedLongEdge)
+    {
         return false;
+    }
     if (!vstc::bcn::IsSupportedBCn(d.Format))
         return false;
     if (d.MipLevels < vstc::config::kMinMipLevels || d.ArraySize != vstc::config::kRequiredArraySize)
@@ -160,6 +175,82 @@ uint64_t ComputeFingerprintFromMip12Buffer(
         }
     }
     return vstc::ComputeTextureFingerprintWithPitch(desc, p1, pitch1, p2, pitch2);
+}
+
+bool TryReadRegistryPath(HKEY root, const wchar_t* subkey, const wchar_t* value, fs::path& out_path) {
+    wchar_t buf[1024]{};
+    DWORD bytes = sizeof(buf);
+    const LONG st = ::RegGetValueW(root, subkey, value, RRF_RT_REG_SZ, nullptr, buf, &bytes);
+    if (st == ERROR_SUCCESS && buf[0] != L'\0') {
+        fs::path p(buf);
+        std::error_code ec;
+        if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+            out_path = std::move(p);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryResolveDcsPaths(fs::path& out_install_dir, fs::path& out_saved_games_dir) {
+    out_install_dir.clear();
+    out_saved_games_dir.clear();
+
+    if (!TryReadRegistryPath(HKEY_CURRENT_USER, L"Software\\Eagle Dynamics\\DCS World", L"Path", out_install_dir)) {
+        TryReadRegistryPath(HKEY_CURRENT_USER, L"Software\\Eagle Dynamics\\DCS World OpenBeta", L"Path", out_install_dir);
+    }
+
+    wchar_t profile[MAX_PATH]{};
+    if (::GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) > 0) {
+        const fs::path sg_dcs = fs::path(profile) / L"Saved Games" / L"DCS";
+        const fs::path sg_ob  = fs::path(profile) / L"Saved Games" / L"DCS.openbeta";
+        std::error_code ec;
+        if (fs::exists(sg_dcs, ec) && fs::is_directory(sg_dcs, ec)) {
+            out_saved_games_dir = sg_dcs;
+        } else if (fs::exists(sg_ob, ec) && fs::is_directory(sg_ob, ec)) {
+            out_saved_games_dir = sg_ob;
+        }
+    }
+    return !out_install_dir.empty();
+}
+
+void AppendDcsScanDirs(
+    const fs::path&        install_dir,
+    const fs::path&        saved_games_dir,
+    const std::wstring&    scope,
+    std::vector<fs::path>& out_dirs)
+{
+    auto add_if_exists = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!p.empty() && fs::exists(p, ec) && fs::is_directory(p, ec)) {
+            out_dirs.push_back(p);
+        }
+    };
+
+    const bool want_all      = (scope.empty() || scope == L"all");
+    const bool want_aircraft = want_all || (scope == L"aircraft");
+    const bool want_terrains = want_all || (scope == L"terrains");
+    const bool want_liveries = want_all || (scope == L"liveries");
+    const bool want_core     = want_all || (scope == L"core");
+
+    if (want_aircraft) {
+        add_if_exists(install_dir / L"Mods" / L"aircraft");
+        add_if_exists(saved_games_dir / L"Mods" / L"aircraft");
+    }
+    if (want_liveries || want_aircraft) {
+        add_if_exists(saved_games_dir / L"Liveries");
+    }
+    if (want_liveries) {
+        add_if_exists(install_dir / L"Bazar" / L"Liveries");
+    }
+    if (want_terrains) {
+        add_if_exists(install_dir / L"Mods" / L"terrains");
+    }
+    if (want_core) {
+        add_if_exists(install_dir / L"Bazar" / L"World" / L"textures");
+        add_if_exists(install_dir / L"CoreMods");
+        add_if_exists(saved_games_dir / L"Mods" / L"tech");
+    }
 }
 
 bool TryResolveCommunityDir(fs::path& out_community_dir, fs::path& out_pkg_root) {
@@ -248,46 +339,64 @@ int VerifyArchive(const fs::path& pak_path) {
 
 void PrintUsage() {
     std::printf(
-        "Usage: vstc_packer.exe [--in <dump_or_community_dir> | --community] --out <archive.ntcpak> [options]\n"
+        "Usage: vstc_packer.exe [--in <dir> ... | --dcs | --dcs-dir <path> | --community] --out <archive.ntcpak> [options]\n"
         "Options:\n"
+        "  --in, -i <dir>            Scan directory recursively for loose .dds and .dds inside .zip (repeatable)\n"
+        "  --dcs                     Auto-detect DCS World install & Saved Games\\DCS folders\n"
+        "  --dcs-dir <path>          Explicit DCS World installation root directory\n"
+        "  --dcs-scope <scope>       DCS scan scope: aircraft | terrains | liveries | core | all (default: all)\n"
         "  --community               Auto-detect MSFS Community folder from UserCfg.opt\n"
+        "  --no-zip                  Skip .zip archives and scan loose .dds files only\n"
         "  --codec neural|lz4|hybrid Cold payload codec (default: neural; hybrid=min(Neural,LZ4) on 16B BCn)\n"
         "  --min-hits <N>            Only pack assets with manifest hit_count >= N (default: 0)\n"
-        "  --threads <N>        Worker thread count (default: logical cores)\n"
-        "  --ntc-dir <dir>      Optional directory containing official <16hex>.ntc blobs\n"
-        "  --limit <N>          Optional max deduplicated files to encode (for sampling/testing)\n"
-        "  --verify <pak>       Verify mmap mount, 64-bit offsets, O(1) lookup, and XXH32 checksums\n");
+        "  --threads <N>             Worker thread count (default: logical cores)\n"
+        "  --ntc-dir <dir>           Optional directory containing official <16hex>.ntc blobs\n"
+        "  --limit <N>               Optional max deduplicated files to encode (for sampling/testing)\n"
+        "  --verify <pak>            Verify mmap mount, 64-bit offsets, O(1) lookup, and XXH32 checksums\n");
 }
+
+struct SourceItem {
+    fs::path          path;         // Loose .dds file OR parent .zip archive path
+    bool              from_zip = false;
+    vstc::ZipDdsEntry zip_entry{};
+};
 
 struct CandidateTask {
     fs::path             path;
+    bool                 from_zip     = false;
+    vstc::ZipDdsEntry    zip_entry{};
+    uint32_t             header_bytes = 0;
     D3D11_TEXTURE2D_DESC desc{};
-    uint64_t             fingerprint = 0;
-    uint64_t             hit_hint    = 0;
+    uint64_t             fingerprint  = 0;
+    uint64_t             hit_hint     = 0;
 };
 
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    fs::path in_path;
+    std::vector<fs::path> in_paths;
     fs::path out_path;
     fs::path ntc_dir;
     fs::path verify_path;
+    fs::path dcs_dir;
+    std::wstring dcs_scope = L"all";
     vstc::ColdCodecId codec = vstc::ColdCodecId::VstcNeuralLatent;
-    bool hybrid_codec = false;
-    uint64_t min_hits = 0;
-    uint32_t threads  = std::max(1u, std::thread::hardware_concurrency());
-    uint32_t limit_n  = 0;
+    bool hybrid_codec  = false;
+    bool scan_zips     = true;
+    uint64_t min_hits  = 0;
+    uint32_t threads   = std::max(1u, std::thread::hardware_concurrency());
+    uint32_t limit_n   = 0;
     bool use_community = false;
+    bool use_dcs       = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if ((arg == L"--in" || arg == L"-i") && i + 1 < argc) {
-            in_path = argv[++i];
+            in_paths.emplace_back(argv[++i]);
         } else if ((arg == L"--out" || arg == L"-o") && i + 1 < argc) {
             out_path = argv[++i];
         } else if (arg == L"--codec" && i + 1 < argc) {
-            const std::wstring c = argv[++i];
+            const std::wstring c = ToLowerWide(argv[++i]);
             if (c == L"lz4") {
                 codec = vstc::ColdCodecId::Lz4RawBCn;
                 hybrid_codec = false;
@@ -310,6 +419,15 @@ int wmain(int argc, wchar_t** argv) {
             verify_path = argv[++i];
         } else if (arg == L"--community") {
             use_community = true;
+        } else if (arg == L"--dcs") {
+            use_dcs = true;
+        } else if (arg == L"--dcs-dir" && i + 1 < argc) {
+            use_dcs = true;
+            dcs_dir = argv[++i];
+        } else if (arg == L"--dcs-scope" && i + 1 < argc) {
+            dcs_scope = ToLowerWide(argv[++i]);
+        } else if (arg == L"--no-zip") {
+            scan_zips = false;
         } else if (arg == L"--help" || arg == L"-h") {
             PrintUsage();
             return 0;
@@ -320,61 +438,150 @@ int wmain(int argc, wchar_t** argv) {
         return VerifyArchive(verify_path);
     }
 
+    if (use_dcs) {
+        fs::path detected_install, saved_games;
+        TryResolveDcsPaths(detected_install, saved_games);
+        const fs::path install = dcs_dir.empty() ? detected_install : dcs_dir;
+        if (install.empty() || !fs::exists(install)) {
+            std::fwprintf(stderr, L"[Packer] Failed to locate DCS World directory (use --dcs-dir <path>)\n");
+            return 1;
+        }
+        AppendDcsScanDirs(install, saved_games, dcs_scope, in_paths);
+        if (out_path.empty()) {
+            const fs::path bin_dir = install / L"bin";
+            out_path = (fs::exists(bin_dir) ? bin_dir : install) / L"vstream_assets.ntcpak";
+        }
+        std::wprintf(L"[Packer] DCS mode: install=%s | saved_games=%s | scope=%s | roots=%zu\n",
+                     install.c_str(),
+                     saved_games.empty() ? L"(none)" : saved_games.c_str(),
+                     dcs_scope.c_str(),
+                     in_paths.size());
+    }
+
     if (use_community) {
         fs::path comm, pkg_root;
         if (!TryResolveCommunityDir(comm, pkg_root)) {
             std::fwprintf(stderr, L"[Packer] Failed to locate Community directory from UserCfg.opt\n");
             return 1;
         }
-        in_path = comm;
+        in_paths.push_back(comm);
         if (out_path.empty()) {
             out_path = pkg_root / L"vstream_assets.ntcpak";
         }
     }
 
-    if (in_path.empty()) {
+    if (in_paths.empty()) {
         PrintUsage();
         return 1;
     }
 
-    const fs::path dump_dir = fs::is_directory(in_path) ? in_path : in_path.parent_path();
-    const fs::path manifest_path = fs::is_directory(in_path) ? (dump_dir / L"dump_manifest.json") : in_path;
+    const fs::path primary_in = fs::is_directory(in_paths[0]) ? in_paths[0] : in_paths[0].parent_path();
     if (out_path.empty()) {
-        out_path = dump_dir / L"vstream_assets.ntcpak";
+        out_path = primary_in / L"vstream_assets.ntcpak";
     }
 
     const auto t0 = std::chrono::steady_clock::now();
 
     std::unordered_map<std::wstring, ManifestRecord> by_file;
-    if (fs::exists(manifest_path)) {
-        for (auto& r : ParseManifestJson(manifest_path)) {
-            by_file[Utf8ToWide(r.file)] = r;
-        }
-    }
-
-    std::vector<fs::path> dds_files;
-    if (fs::exists(dump_dir) && fs::is_directory(dump_dir)) {
-        std::error_code ec;
-        for (const auto& ent : fs::recursive_directory_iterator(
-                 dump_dir, fs::directory_options::skip_permission_denied, ec))
-        {
-            if (!ent.is_regular_file(ec)) continue;
-            auto ext = ent.path().extension().wstring();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-            if (ext == L".dds") {
-                dds_files.push_back(ent.path());
+    for (const auto& ip : in_paths) {
+        const fs::path dir = fs::is_directory(ip) ? ip : ip.parent_path();
+        const fs::path manifest_path = fs::is_directory(ip) ? (dir / L"dump_manifest.json") : ip;
+        if (fs::exists(manifest_path) && fs::is_regular_file(manifest_path)) {
+            for (auto& r : ParseManifestJson(manifest_path)) {
+                by_file[Utf8ToWide(r.file)] = r;
             }
         }
     }
 
+    std::vector<SourceItem> sources;
+    std::vector<fs::path> zip_files;
+    std::size_t loose_dds_count = 0;
+
+    for (const auto& ip : in_paths) {
+        std::error_code ec;
+        if (fs::is_regular_file(ip, ec)) {
+            const std::wstring ext = ToLowerWide(ip.extension().wstring());
+            if (ext == L".dds") {
+                sources.push_back(SourceItem{ip, false, {}});
+                ++loose_dds_count;
+            } else if (scan_zips && ext == L".zip") {
+                zip_files.push_back(ip);
+            }
+            continue;
+        }
+        if (!fs::exists(ip, ec) || !fs::is_directory(ip, ec)) continue;
+
+        for (const auto& ent : fs::recursive_directory_iterator(
+                 ip, fs::directory_options::skip_permission_denied, ec))
+        {
+            if (!ent.is_regular_file(ec)) continue;
+            const std::wstring ext = ToLowerWide(ent.path().extension().wstring());
+            if (ext == L".dds") {
+                sources.push_back(SourceItem{ent.path(), false, {}});
+                ++loose_dds_count;
+            } else if (scan_zips && ext == L".zip") {
+                zip_files.push_back(ent.path());
+            }
+        }
+    }
+
+    // Enumerate .dds entries across discovered .zip archives in parallel
+    std::atomic<std::size_t> zip_idx{0};
+    std::atomic<std::size_t> zip_ok_count{0};
+    std::atomic<std::size_t> zip_skipped_archives{0};
+    std::atomic<uint64_t>    zip_encrypted_entries{0};
+    std::atomic<std::size_t> zip_dds_count{0};
+    std::mutex               src_mutex;
+
+    if (!zip_files.empty()) {
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (uint32_t t = 0; t < threads; ++t) {
+            workers.emplace_back([&]() {
+                std::vector<vstc::ZipDdsEntry> entries;
+                std::vector<SourceItem> local_items;
+                while (true) {
+                    const std::size_t idx = zip_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= zip_files.size()) break;
+
+                    uint32_t enc = 0;
+                    if (!vstc::ListZipDdsEntries(zip_files[idx].c_str(), entries, &enc)) {
+                        zip_skipped_archives.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    zip_ok_count.fetch_add(1, std::memory_order_relaxed);
+                    if (enc > 0) {
+                        zip_encrypted_entries.fetch_add(enc, std::memory_order_relaxed);
+                    }
+                    for (auto& ze : entries) {
+                        local_items.push_back(SourceItem{zip_files[idx], true, std::move(ze)});
+                    }
+                }
+                if (!local_items.empty()) {
+                    zip_dds_count.fetch_add(local_items.size(), std::memory_order_relaxed);
+                    std::lock_guard lock(src_mutex);
+                    sources.reserve(sources.size() + local_items.size());
+                    for (auto& it : local_items) {
+                        sources.push_back(std::move(it));
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
+
     const wchar_t* codec_label = hybrid_codec ? L"hybrid" :
         ((codec == vstc::ColdCodecId::Lz4RawBCn) ? L"lz4" : L"neural");
-    std::wprintf(L"[Packer] Scanned %zu DDS files in %s (threads=%u, codec=%s)\n",
-                 dds_files.size(), dump_dir.c_str(), threads, codec_label);
+    std::wprintf(
+        L"[Packer] Scanned %zu loose .dds + %zu zip .dds (zips=%zu ok=%zu protected/skipped=%zu enc_entries=%llu) in %s (threads=%u, codec=%s)\n",
+        loose_dds_count, zip_dds_count.load(),
+        zip_files.size(), zip_ok_count.load(), zip_skipped_archives.load(),
+        static_cast<unsigned long long>(zip_encrypted_entries.load()),
+        primary_in.c_str(), threads, codec_label);
     std::fflush(stdout);
 
-    if (dds_files.empty()) {
-        std::fwprintf(stderr, L"[Packer] No .dds files found under %s\n", dump_dir.c_str());
+    if (sources.empty()) {
+        std::fwprintf(stderr, L"[Packer] No .dds sources found under %s\n", primary_in.c_str());
         return 1;
     }
 
@@ -391,12 +598,15 @@ int wmain(int argc, wchar_t** argv) {
         for (uint32_t t = 0; t < threads; ++t) {
             workers.emplace_back([&]() {
                 std::vector<uint8_t> mips12;
+                std::vector<uint8_t> zip_buf;
                 while (true) {
                     const std::size_t idx = scan_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= dds_files.size()) break;
+                    if (idx >= sources.size()) break;
 
-                    const fs::path& file_path = dds_files[idx];
-                    const std::wstring fname = file_path.filename().wstring();
+                    const SourceItem& item = sources[idx];
+                    const std::wstring fname = item.from_zip
+                        ? Utf8ToWide(item.zip_entry.internal_name)
+                        : item.path.filename().wstring();
                     uint64_t hit_hint = 0;
                     uint64_t manifest_fp = 0;
                     if (!by_file.empty()) {
@@ -411,9 +621,38 @@ int wmain(int argc, wchar_t** argv) {
                     }
 
                     D3D11_TEXTURE2D_DESC desc{};
-                    if (!vstc::ReadDDSTopMips(file_path.c_str(), 1u, 2u, desc, mips12) ||
-                        !IsManagedCandidateDesc(desc))
-                    {
+                    uint32_t header_bytes = 0;
+                    bool read_ok = false;
+
+                    if (!item.from_zip) {
+                        read_ok = vstc::ReadDDSTopMips(item.path.c_str(), 1u, 2u, desc, mips12) &&
+                                  IsManagedCandidateDesc(desc);
+                    } else {
+                        // Fast 148-byte header probe before decompressing full Mip 0..2 payload
+                        if (vstc::ExtractZipEntryPrefix(item.path.c_str(), item.zip_entry, 148u, zip_buf) &&
+                            vstc::ParseDDSHeaderFromMemory(zip_buf.data(), zip_buf.size(), desc, header_bytes) &&
+                            IsManagedCandidateDesc(desc))
+                        {
+                            const uint64_t full_chain = vstc::bcn::TotalMipChainSize64(
+                                desc.Format, desc.Width, desc.Height, desc.MipLevels);
+                            if (full_chain > 0 && item.zip_entry.uncompressed_size >= header_bytes + full_chain) {
+                                uint64_t need = header_bytes;
+                                const uint32_t end_m = std::min<uint32_t>(desc.MipLevels, 3u);
+                                for (uint32_t m = 0; m < end_m; ++m) {
+                                    need += vstc::bcn::SliceSize(
+                                        desc.Format,
+                                        vstc::bcn::MipWidth(desc.Width, m),
+                                        vstc::bcn::MipHeight(desc.Height, m));
+                                }
+                                if (vstc::ExtractZipEntryPrefix(item.path.c_str(), item.zip_entry, need, zip_buf)) {
+                                    read_ok = vstc::ReadDDSTopMipsFromMemory(
+                                        zip_buf.data(), zip_buf.size(), 1u, 2u, desc, mips12, true);
+                                }
+                            }
+                        }
+                    }
+
+                    if (!read_ok) {
                         unreadable_or_skipped.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
@@ -430,7 +669,15 @@ int wmain(int argc, wchar_t** argv) {
                     std::lock_guard lock(dedup_mutex);
                     auto it = dedup_map.find(fp);
                     if (it == dedup_map.end() || hit_hint > it->second.hit_hint) {
-                        dedup_map[fp] = CandidateTask{file_path, desc, fp, hit_hint};
+                        CandidateTask ct{};
+                        ct.path         = item.path;
+                        ct.from_zip     = item.from_zip;
+                        ct.zip_entry    = item.zip_entry;
+                        ct.header_bytes = header_bytes;
+                        ct.desc         = desc;
+                        ct.fingerprint  = fp;
+                        ct.hit_hint     = hit_hint;
+                        dedup_map[fp]   = std::move(ct);
                     }
                 }
             });
@@ -499,6 +746,7 @@ int wmain(int argc, wchar_t** argv) {
         for (uint32_t t = 0; t < threads; ++t) {
             workers.emplace_back([&]() {
                 std::vector<uint8_t> mip0;
+                std::vector<uint8_t> zip_buf;
                 std::vector<uint8_t> rgba;
                 std::vector<uint8_t> payload;
                 std::vector<uint8_t> neural_payload;
@@ -522,13 +770,24 @@ int wmain(int argc, wchar_t** argv) {
                     if (idx >= tasks.size()) break;
 
                     const CandidateTask& task = tasks[idx];
-                    D3D11_TEXTURE2D_DESC read_desc{};
-                    if (!vstc::ReadDDSTopMips(task.path.c_str(), 0u, 1u, read_desc, mip0))
-                        continue;
-
                     const uint32_t mip0_bytes = vstc::bcn::SliceSize(
                         task.desc.Format, task.desc.Width, task.desc.Height);
-                    if (mip0_bytes == 0 || mip0.size() < mip0_bytes)
+                    if (mip0_bytes == 0)
+                        continue;
+
+                    D3D11_TEXTURE2D_DESC read_desc{};
+                    bool got_mip0 = false;
+                    if (!task.from_zip) {
+                        got_mip0 = vstc::ReadDDSTopMips(task.path.c_str(), 0u, 1u, read_desc, mip0);
+                    } else {
+                        const uint64_t need = static_cast<uint64_t>(task.header_bytes) + mip0_bytes;
+                        if (vstc::ExtractZipEntryPrefix(task.path.c_str(), task.zip_entry, need, zip_buf)) {
+                            got_mip0 = vstc::ReadDDSTopMipsFromMemory(
+                                zip_buf.data(), zip_buf.size(), 0u, 1u, read_desc, mip0, true);
+                        }
+                    }
+
+                    if (!got_mip0 || mip0.size() < mip0_bytes)
                         continue;
 
                     vstc::NtcPakEntry ent{};

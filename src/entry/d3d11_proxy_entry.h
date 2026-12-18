@@ -29,6 +29,7 @@ void RegisterPrimarySwapChain(IDXGISwapChain* real_sc);
 bool EnterPresentHookScope() noexcept;
 void ExitPresentHookScope() noexcept;
 void RemoveDXGIHooks();
+void RearmCrashObserverVEH() noexcept;
 
 } // namespace vstc::entry
 

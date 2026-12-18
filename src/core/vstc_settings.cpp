@@ -131,6 +131,10 @@ void ApplyKeyValue(RuntimeSettings& cfg, const std::string& key_raw, const std::
     } else if (key == "lz4_ram_max_mb" || key == "vstc_lz4_ram_max_mb") {
         const unsigned long long mb = std::strtoull(val.c_str(), nullptr, 10);
         if (mb >= 64ull) cfg.lz4_ram_budget_bytes = mb * 1024ull * 1024ull;
+    } else if (key == "pak_mmap" || key == "vstc_pak_mmap") {
+        cfg.pak_mmap = TryParseBool(val, cfg.pak_mmap);
+    } else if (key == "purge_terrain_cache" || key == "vstc_purge_terrain_cache") {
+        cfg.purge_terrain_cache = TryParseBool(val, cfg.purge_terrain_cache);
     }
 }
 
@@ -204,6 +208,21 @@ RuntimeSettings LoadRuntimeSettings() {
     ApplyEnvVar(cfg, L"VSTC_MIP1_MIN_DIM", "mip1_min_dim");
     ApplyEnvVar(cfg, L"VSTC_MAX_PROMOTE_DIM", "max_promote_dim");
     ApplyEnvVar(cfg, L"VSTC_LZ4_RAM_MAX_MB", "lz4_ram_max_mb");
+    ApplyEnvVar(cfg, L"VSTC_PAK_MMAP", "pak_mmap");
+    ApplyEnvVar(cfg, L"VSTC_PURGE_TERRAIN_CACHE", "purge_terrain_cache");
+
+    // Resolve relative paths (e.g. "..\bin\vstream_assets.ntcpak" in DCS bin-mt\VStream-NTC.ini)
+    // against the DLL directory so process CWD never breaks asset lookup.
+    auto resolve_rel = [&](std::wstring& p) {
+        if (p.empty()) return;
+        std::filesystem::path fp(p);
+        if (!fp.is_absolute()) {
+            p = (std::filesystem::path(dir) / fp).lexically_normal().wstring();
+        }
+    };
+    resolve_rel(cfg.dump_dir);
+    resolve_rel(cfg.pak_path);
+    resolve_rel(cfg.libntc_path);
 
     return cfg;
 }

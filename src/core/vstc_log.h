@@ -120,7 +120,7 @@ inline void WriteCrashLogDirect(const char* text, int len = -1) noexcept {
     HANDLE h = ::CreateFileW(
         log_path,
         FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
@@ -162,7 +162,13 @@ inline void EnsureFileLocked(LoggerState& st) {
         }
     }
 
-    st.file = _wfsopen(log_path.c_str(), L"w", _SH_DENYWR);
+    // Truncate fresh per-run log, then reopen in append + _SH_DENYNO mode so
+    // WriteCrashLogDirect (FILE_APPEND_DATA) can append without ERROR_SHARING_VIOLATION
+    // and subsequent LogV writes (e.g. Watchdog) never overwrite crash lines.
+    if (std::FILE* trunc = _wfsopen(log_path.c_str(), L"w", _SH_DENYNO)) {
+        std::fclose(trunc);
+    }
+    st.file = _wfsopen(log_path.c_str(), L"a", _SH_DENYNO);
     if (st.file) {
         wchar_t proc[MAX_PATH]{};
         ::GetModuleFileNameW(nullptr, proc, MAX_PATH);

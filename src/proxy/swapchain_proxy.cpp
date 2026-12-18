@@ -50,8 +50,9 @@ HRESULT STDMETHODCALLTYPE SwapChainProxy::QueryInterface(REFIID riid, void** ppv
         return S_OK;
     }
 
-    // If the engine requests IDXGISwapChain1..4 (e.g. Present1 / GetCurrentBackBufferIndex),
-    // ensure IDXGISwapChain1::Present1 is MinHook'd so OnPrePresent() still runs.
+    // If the engine requests IDXGISwapChain1..4 (e.g. Present / Present1 / GetCurrentBackBufferIndex),
+    // ensure BOTH Present and Present1 are MinHook'd so OnPrePresent() still runs regardless of which
+    // method the engine calls on the unwrapped IDXGISwapChain1..4 interface.
     if (riid == __uuidof(IDXGISwapChain1) ||
         riid == __uuidof(IDXGISwapChain2) ||
         riid == __uuidof(IDXGISwapChain3) ||
@@ -59,14 +60,17 @@ HRESULT STDMETHODCALLTYPE SwapChainProxy::QueryInterface(REFIID riid, void** ppv
     {
         const HRESULT hr = real_->QueryInterface(riid, ppv);
         if (SUCCEEDED(hr) && *ppv) {
+            entry::EnsureSwapChainPresentHooked(real_);
             entry::EnsureSwapChainPresent1Hooked(static_cast<IDXGISwapChain1*>(*ppv));
         }
         return hr;
     }
 
-    vstc::log::LogUnhandledIID("SwapChainProxy", riid);
-    *ppv = nullptr;
-    return E_NOINTERFACE;
+    const HRESULT hr = real_->QueryInterface(riid, ppv);
+    if (SUCCEEDED(hr)) {
+        vstc::log::LogUnhandledIID("SwapChainProxy(fwd)", riid);
+    }
+    return hr;
 }
 
 ULONG STDMETHODCALLTYPE SwapChainProxy::AddRef() {

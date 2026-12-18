@@ -85,6 +85,7 @@ set(VSTC_PAK_HEADERS
     src/pak/ntcpak_format.h
     src/pak/ntcpak_archive.h
     src/pak/ntcpak_builder.h
+    src/pak/zip_reader.h
 )
 
 set(VSTC_CODEC_HEADERS
@@ -129,6 +130,7 @@ set(VSTC_HASH_HEADERS
 
 set(VSTC_ENTRY_HEADERS
     src/entry/d3d11_proxy_entry.h
+    src/entry/process_filter.h
 )
 
 # Implementation files
@@ -244,6 +246,7 @@ add_executable(vstc_packer
     src/dump/dds_io.cpp
     src/pak/ntcpak_archive.cpp
     src/pak/ntcpak_builder.cpp
+    src/pak/zip_reader.cpp
     src/codec/bcn_cpu_codec.cpp
     src/codec/neural_latent_codec.cpp
 )
@@ -251,6 +254,7 @@ target_include_directories(vstc_packer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vstc_packer PRIVATE
     ${VSTC_LZ4_TARGET}
     ${VSTC_XXHASH_TARGET}
+    advapi32.lib
     dxgi.lib
     dxguid.lib
 )
@@ -292,6 +296,7 @@ if(VSTC_BUILD_TESTS)
         src/dump/texture_dumper.cpp
         src/pak/ntcpak_archive.cpp
         src/pak/ntcpak_builder.cpp
+        src/pak/zip_reader.cpp
         src/codec/bcn_cpu_codec.cpp
         src/codec/neural_latent_codec.cpp
         src/codec/libntc_adapter.cpp

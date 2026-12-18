@@ -17,9 +17,12 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include <d3d11_4.h>
 #include <dxgi.h>
@@ -193,6 +196,16 @@ public:
     };
     FilterStats& Stats() noexcept { return stats_; }
 
+    // ── Live stall watchdog counters (zero-cost atomics) ──────────
+    struct ActivityCounters {
+        std::atomic<uint32_t> in_create_tex{0};
+        std::atomic<uint32_t> in_real_create_tex{0};
+        std::atomic<uint32_t> in_mip1_ds{0};
+        std::atomic<uint32_t> in_create_srv{0};
+        std::atomic<uint32_t> in_present{0};
+    };
+    ActivityCounters& Activity() noexcept { return activity_; }
+
     // ── Proxy back-pointers ───────────────────────────────────────
 
 private:
@@ -204,6 +217,9 @@ private:
     bool CaptureTextureForDump(ManagedTexture* tex);
     void PollDumperHotkeysAndCapture(uint64_t frame);
     void LogTelemetryIfDue(uint64_t frame);
+    void StartWatchdog();
+    void StopWatchdog();
+    void WatchdogLoop();
 
     struct ActiveSliceUpload {
         UpgradeResult res{};
@@ -276,6 +292,13 @@ private:
     uint64_t              total_upgrades_        = 0;
     uint64_t              total_evictions_       = 0;
     bool                  initialised_           = false;
+    ActivityCounters      activity_;
+    std::atomic<uint64_t> last_present_qpc_{0};
+    std::atomic<DWORD>    render_tid_{0};
+    std::mutex            watchdog_mutex_;
+    std::condition_variable watchdog_cv_;
+    bool                  watchdog_stop_         = false;
+    std::thread           watchdog_thread_;
 
     // ── Back-pointers ─────────────────────────────────────────────
     ID3D11Device*         real_device_      = nullptr;

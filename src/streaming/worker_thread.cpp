@@ -159,15 +159,16 @@ void WorkerThread::ProcessRequest(const UpgradeRequest& req) {
         return s;
     };
 
-    // ── Tier 1: .ntcpak memory-mapped cold archive ────────────────
+    // ── Tier 1: .ntcpak resident-index + positional/mmap cold archive ─
     const bool force_lz4 = settings_ && (settings_->preferred_codec == PreferredColdCodec::ForceLz4);
     NtcPakLookupResult pak_hit{};
     if (!tex->is_downsampled_mip1 && !force_lz4 && pak_archive_ && pak_archive_->IsMounted() &&
         tex->fingerprint != 0 && pak_archive_->Lookup(tex->fingerprint, pak_hit) && pak_hit.entry)
     {
-        const uint32_t actual_hash = ::XXH32(pak_hit.payload, pak_hit.payload_size, 0x56535443u);
-        const bool payload_intact = (pak_hit.entry->payload_xxh32 == 0) ||
-                                    (actual_hash == pak_hit.entry->payload_xxh32);
+        const uint8_t* payload_ptr = nullptr;
+        const bool payload_intact =
+            pak_archive_->ReadPayload(*pak_hit.entry, pak_payload_scratch_, payload_ptr) &&
+            (payload_ptr != nullptr);
         const auto cid = static_cast<ColdCodecId>(pak_hit.entry->codec_id);
         const bool is_gpu_codec = payload_intact &&
                                   (cid == ColdCodecId::VstcNeuralLatent || cid == ColdCodecId::NvidiaRtxNtc);
@@ -193,7 +194,7 @@ void WorkerThread::ProcessRequest(const UpgradeRequest& req) {
                         dreq.height              = full_desc.Height;
                         dreq.mip_levels          = static_cast<uint16_t>(full_desc.MipLevels);
                         dreq.codec_id            = cid;
-                        dreq.payload             = pak_hit.payload;
+                        dreq.payload             = payload_ptr;
                         dreq.payload_size        = pak_hit.payload_size;
                         dreq.unpacked_mip0_bytes = pak_hit.entry->unpacked_mip0_bytes;
                         dreq.shared_dst_tex      = shared_tex;
@@ -254,7 +255,7 @@ void WorkerThread::ProcessRequest(const UpgradeRequest& req) {
                     dreq.height              = full_desc.Height;
                     dreq.mip_levels          = static_cast<uint16_t>(full_desc.MipLevels);
                     dreq.codec_id            = cid;
-                    dreq.payload             = pak_hit.payload;
+                    dreq.payload             = payload_ptr;
                     dreq.payload_size        = pak_hit.payload_size;
                     dreq.unpacked_mip0_bytes = pak_hit.entry->unpacked_mip0_bytes;
 
@@ -275,7 +276,7 @@ void WorkerThread::ProcessRequest(const UpgradeRequest& req) {
                     LARGE_INTEGER t0{};
                     ::QueryPerformanceCounter(&t0);
                     VnlGpuHeader vnl_hdr{};
-                    if (UnpackNeuralLatentToGpuBlob(pak_hit.payload, pak_hit.payload_size, cpu_vnl_scratch_, vnl_hdr) &&
+                    if (UnpackNeuralLatentToGpuBlob(payload_ptr, pak_hit.payload_size, cpu_vnl_scratch_, vnl_hdr) &&
                         vnl_hdr.width == full_desc.Width && vnl_hdr.height == full_desc.Height &&
                         DecodeNeuralLatentGpuBlobFast(
                             cpu_vnl_scratch_.data(),
@@ -298,7 +299,7 @@ void WorkerThread::ProcessRequest(const UpgradeRequest& req) {
                     LARGE_INTEGER t0{};
                     ::QueryPerformanceCounter(&t0);
                     const int dec = ::LZ4_decompress_safe(
-                        reinterpret_cast<const char*>(pak_hit.payload),
+                        reinterpret_cast<const char*>(payload_ptr),
                         reinterpret_cast<char*>(dst_ptr),
                         static_cast<int>(pak_hit.payload_size),
                         static_cast<int>(mip0_bytes));

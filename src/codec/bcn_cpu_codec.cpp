@@ -857,8 +857,18 @@ bool DownsampleBCnCPU(
         std::memcpy(dst + 4, &idx, 4);
     };
 
+    static std::atomic<int> s_active_ds{0};
+    struct DsScope {
+        int concurrent = 1;
+        DsScope() noexcept : concurrent(s_active_ds.fetch_add(1, std::memory_order_acq_rel) + 1) {}
+        ~DsScope() noexcept { s_active_ds.fetch_sub(1, std::memory_order_release); }
+    } ds_scope;
+
+    // Avoid multiplying Win32 threadpool work items when DCS calls CreateTexture2D
+    // concurrently from 8-16 background loader threads.
+    const uint32_t workers = (ds_scope.concurrent <= 1) ? 4u : 1u;
     const uint32_t chunk_by = (out_by >= 64u) ? 16u : out_by;
-    CpuParallelFor(out_by, chunk_by, 10u, [&](uint32_t by_beg, uint32_t by_end) {
+    CpuParallelFor(out_by, chunk_by, workers, [&](uint32_t by_beg, uint32_t by_end) {
         const uint32_t sb_cols = (div_shift == 2u) ? 4u : 2u;
         for (uint32_t by_o = by_beg; by_o < by_end; ++by_o) {
             for (uint32_t bx_o = 0; bx_o < out_bx; ++bx_o) {

@@ -221,6 +221,123 @@ bool WriteDDSFile(
     return true;
 }
 
+bool ParseDDSHeaderFromMemory(
+    const uint8_t*        data,
+    std::size_t           data_size,
+    D3D11_TEXTURE2D_DESC& out_desc,
+    uint32_t&             out_header_bytes) noexcept
+{
+    out_desc = {};
+    out_header_bytes = 0;
+    if (!data || data_size < sizeof(uint32_t) + sizeof(DDSHeader))
+        return false;
+
+    uint32_t magic = 0;
+    DDSHeader hdr{};
+    std::memcpy(&magic, data, sizeof(magic));
+    std::memcpy(&hdr, data + sizeof(magic), sizeof(hdr));
+    if (magic != kDdsMagic || hdr.size != sizeof(DDSHeader))
+        return false;
+
+    if (hdr.width == 0 || hdr.height == 0 ||
+        (hdr.caps2 & kDdscaps2Cubemap) != 0 ||
+        ((hdr.flags & kDdsdDepth) != 0 && hdr.depth > 1u))
+    {
+        return false;
+    }
+
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    uint32_t array_size = 1u;
+    uint32_t header_bytes = static_cast<uint32_t>(sizeof(magic) + sizeof(hdr));
+
+    if ((hdr.ddspf.flags & kDdpfFourCC) != 0 && hdr.ddspf.four_cc == kFourCCDX10) {
+        if (data_size < header_bytes + sizeof(DDSHeaderDXT10))
+            return false;
+        DDSHeaderDXT10 dxt10{};
+        std::memcpy(&dxt10, data + header_bytes, sizeof(dxt10));
+        if (dxt10.resource_dimension != kDx10DimTexture2D ||
+            (dxt10.misc_flag & kDx10MiscTextureCube) != 0 ||
+            dxt10.array_size == 0u)
+        {
+            return false;
+        }
+        fmt = static_cast<DXGI_FORMAT>(dxt10.dxgi_format);
+        array_size = dxt10.array_size;
+        header_bytes += static_cast<uint32_t>(sizeof(dxt10));
+    } else if ((hdr.ddspf.flags & kDdpfFourCC) != 0) {
+        fmt = FourCCToDXGI(hdr.ddspf.four_cc);
+    }
+
+    const uint32_t mips = ((hdr.flags & kDdsdMipmapCount) != 0 || hdr.mip_map_count > 1u)
+        ? std::max(1u, hdr.mip_map_count)
+        : 1u;
+    if (!bcn::IsSupportedBCn(fmt) || array_size != 1u || mips > 16u)
+        return false;
+
+    out_desc.Width            = hdr.width;
+    out_desc.Height           = hdr.height;
+    out_desc.MipLevels        = mips;
+    out_desc.ArraySize        = array_size;
+    out_desc.Format           = fmt;
+    out_desc.SampleDesc.Count = 1;
+    out_desc.Usage            = D3D11_USAGE_DEFAULT;
+    out_desc.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+    out_header_bytes          = header_bytes;
+    return true;
+}
+
+bool ReadDDSTopMipsFromMemory(
+    const uint8_t*        data,
+    std::size_t           data_size,
+    uint32_t              first_mip,
+    uint32_t              mip_count,
+    D3D11_TEXTURE2D_DESC& out_desc,
+    std::vector<uint8_t>& out_mip_bytes,
+    bool                  allow_partial_tail)
+{
+    out_mip_bytes.clear();
+    if (!data || mip_count == 0) return false;
+
+    uint32_t header_bytes = 0;
+    if (!ParseDDSHeaderFromMemory(data, data_size, out_desc, header_bytes))
+        return false;
+    if (first_mip >= out_desc.MipLevels)
+        return false;
+
+    const uint64_t remaining = static_cast<uint64_t>(data_size) - header_bytes;
+    if (!allow_partial_tail) {
+        const uint64_t total_payload_bytes = bcn::TotalMipChainSize64(
+            out_desc.Format, out_desc.Width, out_desc.Height, out_desc.MipLevels);
+        if (total_payload_bytes == 0 || remaining < total_payload_bytes)
+            return false;
+    }
+
+    uint64_t skip_bytes = 0;
+    for (uint32_t m = 0; m < first_mip; ++m) {
+        skip_bytes += bcn::SliceSize(out_desc.Format,
+                                     bcn::MipWidth(out_desc.Width, m),
+                                     bcn::MipHeight(out_desc.Height, m));
+    }
+    const uint32_t end_mip = (mip_count > out_desc.MipLevels - first_mip)
+        ? out_desc.MipLevels
+        : (first_mip + mip_count);
+    uint64_t read_bytes = 0;
+    for (uint32_t m = first_mip; m < end_mip; ++m) {
+        read_bytes += bcn::SliceSize(out_desc.Format,
+                                     bcn::MipWidth(out_desc.Width, m),
+                                     bcn::MipHeight(out_desc.Height, m));
+    }
+
+    if (read_bytes == 0 || skip_bytes + read_bytes > remaining)
+        return false;
+
+    out_mip_bytes.resize(static_cast<std::size_t>(read_bytes));
+    std::memcpy(out_mip_bytes.data(),
+                data + header_bytes + static_cast<std::size_t>(skip_bytes),
+                static_cast<std::size_t>(read_bytes));
+    return true;
+}
+
 bool ReadDDSTopMips(
     const wchar_t*        path,
     uint32_t              first_mip,

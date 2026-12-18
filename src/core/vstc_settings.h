@@ -61,6 +61,8 @@ struct RuntimeSettings {
     uint32_t             mip1_min_dim          = config::kDefaultMip1MinDim;
     uint32_t             max_promote_dim       = config::kDefaultMaxPromoteDim;
     uint64_t             lz4_ram_budget_bytes  = 2048ull * 1024 * 1024;
+    bool                 pak_mmap              = false; // Default false in DCS: keep ~1.4MB index in RAM + positional ReadFile (0 GB MapViewOfFile)
+    bool                 purge_terrain_cache   = true;  // Default true in DCS: FILE_FLAG_NO_BUFFERING open/close on Mods\terrains\*\*.surface5/.sup5/.ng5/.scn5 at Init
 };
 
 /// Load runtime configuration from `<dll_dir>\VStream-NTC.ini` overridden by

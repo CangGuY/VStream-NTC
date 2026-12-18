@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <intrin.h>
 #include <mutex>
+#include <string>
 
 #pragma warning(push)
 #pragma warning(disable : 4091)
@@ -17,6 +19,7 @@
 
 #include "core/vstc_core.h"
 #include "core/vstc_log.h"
+#include "entry/process_filter.h"
 #include "proxy/context_proxy.h"
 #include "proxy/device_proxy.h"
 #include "proxy/swapchain_proxy.h"
@@ -103,6 +106,7 @@ HMODULE                           g_real_d3d11                  = nullptr;
 PFN_D3D11CreateDevice             g_real_create_device          = nullptr;
 PFN_D3D11CreateDeviceAndSwapChain g_real_create_dev_swapchain   = nullptr;
 std::once_flag                    g_load_once;
+std::atomic<bool>                 g_passthrough_only{false};
 
 std::mutex                        g_hook_mutex;
 bool                              g_mh_inited                   = false;
@@ -123,6 +127,33 @@ void* GetVTableSlot(void* obj, std::size_t slot) noexcept {
     return vtable[slot];
 }
 
+std::wstring GetModulePathFromAddress(void* addr) {
+    if (!addr) return {};
+    HMODULE mod = nullptr;
+    if (!::GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &mod) || !mod)
+    {
+        return {};
+    }
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = ::GetModuleFileNameW(mod, path, MAX_PATH);
+    return (len > 0 && len < MAX_PATH) ? std::wstring(path, len) : std::wstring{};
+}
+
+bool IsSameComObject(IUnknown* a, IUnknown* b) noexcept {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok_a = SUCCEEDED(a->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&ua))) && ua;
+    const bool ok_b = SUCCEEDED(b->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&ub))) && ub;
+    const bool same = ok_a && ok_b && (ua == ub);
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return same;
+}
+
 IUnknown* UnwrapDeviceIfProxy(IUnknown* dev) noexcept {
     if (!dev || !vstc::g_core) return dev;
     if (auto* dp = vstc::g_core->GetDeviceProxy()) {
@@ -140,7 +171,7 @@ bool IsPrimarySwapChain(IDXGISwapChain* sc) noexcept {
 
     ID3D11Device* dev = nullptr;
     if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
-        const bool match = (dev == vstc::g_core->RealDevice());
+        const bool match = IsSameComObject(dev, vstc::g_core->RealDevice());
         dev->Release();
         if (match) {
             g_primary_swapchain.store(sc, std::memory_order_release);
@@ -182,10 +213,16 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
 {
     IUnknown* real_dev = UnwrapDeviceIfProxy(pDevice);
     const bool is_primary = vstc::g_core && vstc::g_core->IsInitialised() &&
-                            (real_dev == static_cast<IUnknown*>(vstc::g_core->RealDevice()));
+                            IsSameComObject(real_dev, vstc::g_core->RealDevice());
     const HRESULT hr = g_orig_create_swapchain(factory, real_dev, pDesc, ppSwapChain);
     if (is_primary && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
         IDXGISwapChain* real_sc = *ppSwapChain;
+        vstc::entry::EnsureSwapChainPresentHooked(real_sc);
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(real_sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+            vstc::entry::EnsureSwapChainPresent1Hooked(sc1);
+            sc1->Release();
+        }
         *ppSwapChain = new vstc::SwapChainProxy(real_sc, vstc::g_core);
         real_sc->Release();
     }
@@ -203,7 +240,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChainForHwnd(
 {
     IUnknown* real_dev = UnwrapDeviceIfProxy(pDevice);
     const bool is_primary = vstc::g_core && vstc::g_core->IsInitialised() &&
-                            (real_dev == static_cast<IUnknown*>(vstc::g_core->RealDevice()));
+                            IsSameComObject(real_dev, vstc::g_core->RealDevice());
     const HRESULT hr = g_orig_create_sc_for_hwnd(
         factory, real_dev, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     if (is_primary && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
@@ -217,6 +254,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChainForHwnd(
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = nullptr;
 PVOID                        g_veh_handle = nullptr;
 std::atomic_flag             g_crash_captured = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t>        g_veh_log_count{0};
+std::mutex                   g_veh_rearm_mutex;
 
 using PFN_MiniDumpWriteDump = BOOL(WINAPI*)(
     HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
@@ -238,9 +277,8 @@ constexpr bool IsFatalHardwareException(DWORD code) noexcept {
     }
 }
 
-void RecordFatalCrash(EXCEPTION_POINTERS* ep, const char* source) noexcept {
+void RecordFatalCrash(EXCEPTION_POINTERS* ep, const char* source, bool write_minidump) noexcept {
     if (!ep || !ep->ExceptionRecord) return;
-    if (g_crash_captured.test_and_set(std::memory_order_acq_rel)) return;
 
     const auto* rec = ep->ExceptionRecord;
     HMODULE mod = nullptr;
@@ -248,6 +286,21 @@ void RecordFatalCrash(EXCEPTION_POINTERS* ep, const char* source) noexcept {
     ::GetModuleHandleExW(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         static_cast<LPCWSTR>(rec->ExceptionAddress), &mod);
+
+    if (!write_minidump) {
+        // Filter Win32 IsBadReadPtr / IsBadStringPtr SEH probes inside kernel modules
+        if (mod != nullptr &&
+            (mod == ::GetModuleHandleW(L"KERNELBASE.dll") || mod == ::GetModuleHandleW(L"kernel32.dll")))
+        {
+            return;
+        }
+        if (g_veh_log_count.fetch_add(1, std::memory_order_acq_rel) >= 8u) {
+            return;
+        }
+    } else {
+        if (g_crash_captured.test_and_set(std::memory_order_acq_rel)) return;
+    }
+
     if (mod) {
         ::GetModuleFileNameW(mod, mod_name, MAX_PATH);
     }
@@ -286,7 +339,9 @@ void RecordFatalCrash(EXCEPTION_POINTERS* ep, const char* source) noexcept {
         av_detail);
     vstc::log::WriteCrashLogDirect(msg);
 
-    // Best-effort minidump using late-bound dbghelp.dll beside d3d11.dll
+    if (!write_minidump) return;
+
+    // Best-effort minidump using late-bound dbghelp.dll beside d3d11.dll (UEF only)
     wchar_t dmp_path[MAX_PATH]{};
     vstc::log::BuildSiblingPathW(L"VStream-NTC-crash.dmp", dmp_path, MAX_PATH);
     HMODULE dbghelp = ::LoadLibraryW(L"dbghelp.dll");
@@ -331,13 +386,13 @@ void RecordFatalCrash(EXCEPTION_POINTERS* ep, const char* source) noexcept {
 
 LONG CALLBACK VSTC_VectoredCrashHandler(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord && IsFatalHardwareException(ep->ExceptionRecord->ExceptionCode)) {
-        RecordFatalCrash(ep, "VEH");
+        RecordFatalCrash(ep, "VEH", false);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI VSTC_UnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
-    RecordFatalCrash(ep, "UEF");
+    RecordFatalCrash(ep, "UEF", true);
     return g_prev_uef ? g_prev_uef(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -346,6 +401,8 @@ std::mutex g_core_init_mutex;
 bool InitCoreAndProxies(
     D3D_DRIVER_TYPE      driver_type,
     UINT                 create_flags,
+    bool                 allow_primary,
+    const std::wstring&  caller_base,
     ID3D11Device*        real_dev,
     ID3D11DeviceContext* real_ctx,
     ID3D11Device**       ppDevice,
@@ -359,7 +416,7 @@ bool InitCoreAndProxies(
     bool wrap_primary = false;
     {
         std::lock_guard lock(g_core_init_mutex);
-        if (is_hw_driver && (!vstc::g_core || !vstc::g_core->IsInitialised())) {
+        if (allow_primary && is_hw_driver && (!vstc::g_core || !vstc::g_core->IsInitialised())) {
             if (!vstc::g_core) {
                 vstc::g_core = new vstc::VSTCCore();
             }
@@ -370,8 +427,9 @@ bool InitCoreAndProxies(
     }
 
     if (!wrap_primary) {
-        VSTC_LOG("Entry", "Auxiliary D3D11 device passed through raw (driver=%d, flags=0x%X)",
-                 static_cast<int>(driver_type), create_flags);
+        VSTC_LOG("Entry", "Auxiliary D3D11 device passed through raw (driver=%d, flags=0x%X, caller=%ls)",
+                 static_cast<int>(driver_type), create_flags,
+                 caller_base.empty() ? L"?" : caller_base.c_str());
         if (ppDevice) {
             *ppDevice = real_dev;
         } else if (real_dev) {
@@ -555,6 +613,17 @@ void RemoveDXGIHooks() {
     }
 }
 
+void RearmCrashObserverVEH() noexcept {
+    if (g_passthrough_only.load(std::memory_order_acquire))
+        return;
+    std::lock_guard lock(g_veh_rearm_mutex);
+    if (g_veh_handle) {
+        ::RemoveVectoredExceptionHandler(g_veh_handle);
+        g_veh_handle = nullptr;
+    }
+    g_veh_handle = ::AddVectoredExceptionHandler(1, VSTC_VectoredCrashHandler);
+}
+
 } // namespace vstc::entry
 
 // ── Exported D3D11 Entry Points ───────────────────────────────────
@@ -574,6 +643,13 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDevice(
     if (!vstc::entry::LoadRealD3D11())
         return E_FAIL;
 
+    if (g_passthrough_only.load(std::memory_order_acquire)) {
+        return g_real_create_device(
+            pAdapter, DriverType, Software, Flags,
+            pFeatureLevels, FeatureLevels, SDKVersion,
+            ppDevice, pFeatureLevel, ppImmediateContext);
+    }
+
     // Feature-level probe call (caller didn't ask for device/context)
     if (!ppDevice && !ppImmediateContext) {
         return g_real_create_device(
@@ -582,12 +658,17 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDevice(
             nullptr, pFeatureLevel, nullptr);
     }
 
-    VSTC_LOG("Entry", "VSTC_D3D11CreateDevice(flags=0x%X, driver=%d, adapter=%p, outDev=%d, outCtx=%d)",
-             Flags, static_cast<int>(DriverType), pAdapter, ppDevice != nullptr, ppImmediateContext != nullptr);
+    const std::wstring caller_path = GetModulePathFromAddress(_ReturnAddress());
+    const std::wstring caller_base = vstc::entry::ExtractLowerBasename(caller_path);
+    const bool allow_primary = !vstc::entry::IsAuxiliaryCallerModuleName(caller_base);
+
+    VSTC_LOG("Entry", "VSTC_D3D11CreateDevice(flags=0x%X, driver=%d, adapter=%p, outDev=%d, outCtx=%d, caller=%ls)",
+             Flags, static_cast<int>(DriverType), pAdapter, ppDevice != nullptr, ppImmediateContext != nullptr,
+             caller_base.empty() ? L"?" : caller_base.c_str());
 
     // WorkerThread creates tex_full/srv_full via free-threaded ID3D11Device.
     // Strip D3D11_CREATE_DEVICE_SINGLETHREADED so runtime synchronization is enabled.
-    const UINT safe_flags = Flags & ~D3D11_CREATE_DEVICE_SINGLETHREADED;
+    const UINT safe_flags = allow_primary ? (Flags & ~D3D11_CREATE_DEVICE_SINGLETHREADED) : Flags;
 
     ID3D11Device*        real_dev = nullptr;
     ID3D11DeviceContext* real_ctx = nullptr;
@@ -601,7 +682,7 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDevice(
         return hr;
     }
 
-    InitCoreAndProxies(DriverType, Flags, real_dev, real_ctx, ppDevice, ppImmediateContext);
+    InitCoreAndProxies(DriverType, Flags, allow_primary, caller_base, real_dev, real_ctx, ppDevice, ppImmediateContext);
     return hr;
 }
 
@@ -622,6 +703,13 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDeviceAndSwapChain(
     if (!vstc::entry::LoadRealD3D11() || !g_real_create_dev_swapchain)
         return E_FAIL;
 
+    if (g_passthrough_only.load(std::memory_order_acquire)) {
+        return g_real_create_dev_swapchain(
+            pAdapter, DriverType, Software, Flags,
+            pFeatureLevels, FeatureLevels, SDKVersion,
+            pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+    }
+
     if (!ppDevice && !ppImmediateContext && !ppSwapChain) {
         return g_real_create_dev_swapchain(
             pAdapter, DriverType, Software, Flags,
@@ -629,10 +717,15 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDeviceAndSwapChain(
             pSwapChainDesc, nullptr, nullptr, pFeatureLevel, nullptr);
     }
 
-    VSTC_LOG("Entry", "VSTC_D3D11CreateDeviceAndSwapChain(flags=0x%X, driver=%d, adapter=%p, outSC=%d, outDev=%d)",
-             Flags, static_cast<int>(DriverType), pAdapter, ppSwapChain != nullptr, ppDevice != nullptr);
+    const std::wstring caller_path = GetModulePathFromAddress(_ReturnAddress());
+    const std::wstring caller_base = vstc::entry::ExtractLowerBasename(caller_path);
+    const bool allow_primary = !vstc::entry::IsAuxiliaryCallerModuleName(caller_base);
 
-    const UINT safe_flags = Flags & ~D3D11_CREATE_DEVICE_SINGLETHREADED;
+    VSTC_LOG("Entry", "VSTC_D3D11CreateDeviceAndSwapChain(flags=0x%X, driver=%d, adapter=%p, outSC=%d, outDev=%d, caller=%ls)",
+             Flags, static_cast<int>(DriverType), pAdapter, ppSwapChain != nullptr, ppDevice != nullptr,
+             caller_base.empty() ? L"?" : caller_base.c_str());
+
+    const UINT safe_flags = allow_primary ? (Flags & ~D3D11_CREATE_DEVICE_SINGLETHREADED) : Flags;
 
     ID3D11Device*        real_dev = nullptr;
     ID3D11DeviceContext* real_ctx = nullptr;
@@ -651,10 +744,11 @@ extern "C" HRESULT WINAPI VSTC_D3D11CreateDeviceAndSwapChain(
     }
 
     const bool wrapped = InitCoreAndProxies(
-        DriverType, Flags, real_dev, real_ctx, ppDevice, ppImmediateContext);
+        DriverType, Flags, allow_primary, caller_base, real_dev, real_ctx, ppDevice, ppImmediateContext);
 
     if (ppSwapChain && real_sc) {
         if (wrapped && vstc::g_core) {
+            vstc::entry::EnsureSwapChainPresentHooked(real_sc);
             *ppSwapChain = new vstc::SwapChainProxy(real_sc, vstc::g_core);
             real_sc->Release();
         } else {
@@ -670,17 +764,39 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         ::DisableThreadLibraryCalls(hModule);
         vstc::log::SetModuleHandle(hModule);
-        g_veh_handle = ::AddVectoredExceptionHandler(1, VSTC_VectoredCrashHandler);
-        g_prev_uef = ::SetUnhandledExceptionFilter(VSTC_UnhandledExceptionFilter);
-        vstc::entry::LoadRealD3D11();
-        VSTC_LOG("DllMain", "d3d11.dll proxy attached (VEH+UEF armed)");
-    } else if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr) {
-        VSTC_LOG("DllMain", "d3d11.dll proxy detaching");
-        if (g_veh_handle) {
-            ::RemoveVectoredExceptionHandler(g_veh_handle);
-            g_veh_handle = nullptr;
+
+        wchar_t exe_path[MAX_PATH]{};
+        const DWORD exe_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+        std::wstring allow_csv;
+        wchar_t env_buf[512]{};
+        const DWORD env_len = ::GetEnvironmentVariableW(L"VSTC_ALLOW_PROCESS", env_buf, 512);
+        if (env_len > 0 && env_len < 512) {
+            allow_csv.assign(env_buf, env_len);
         }
-        ::SetUnhandledExceptionFilter(g_prev_uef);
+
+        const bool bypass = vstc::entry::ShouldBypassProcessName(
+            (exe_len > 0 && exe_len < MAX_PATH) ? std::wstring_view(exe_path, exe_len) : std::wstring_view{},
+            allow_csv);
+        g_passthrough_only.store(bypass, std::memory_order_release);
+
+        vstc::entry::LoadRealD3D11();
+        if (!bypass) {
+            g_veh_handle = ::AddVectoredExceptionHandler(1, VSTC_VectoredCrashHandler);
+            g_prev_uef = ::SetUnhandledExceptionFilter(VSTC_UnhandledExceptionFilter);
+            VSTC_LOG("DllMain", "d3d11.dll proxy attached (DCS-ready, VEH+UEF armed)");
+        }
+    } else if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr) {
+        if (!g_passthrough_only.load(std::memory_order_acquire)) {
+            VSTC_LOG("DllMain", "d3d11.dll proxy detaching");
+            {
+                std::lock_guard lock(g_veh_rearm_mutex);
+                if (g_veh_handle) {
+                    ::RemoveVectoredExceptionHandler(g_veh_handle);
+                    g_veh_handle = nullptr;
+                }
+            }
+            ::SetUnhandledExceptionFilter(g_prev_uef);
+        }
         vstc::entry::UnloadRealD3D11();
     }
     return TRUE;

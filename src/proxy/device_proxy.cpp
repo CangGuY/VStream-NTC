@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <dxgi1_5.h>
+#include <d3d10.h>
 #include <d3d11_4.h>
 
 #include "core/bcn_utils.h"
@@ -81,6 +82,18 @@ D3D11_SHADER_RESOURCE_VIEW_DESC AdjustSRVDescForTexLow(
     return low;
 }
 
+struct ScopedAtomicCounter {
+    std::atomic<uint32_t>* ctr = nullptr;
+    explicit ScopedAtomicCounter(std::atomic<uint32_t>* c) noexcept : ctr(c) {
+        if (ctr) ctr->fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ScopedAtomicCounter() noexcept {
+        if (ctr) ctr->fetch_sub(1, std::memory_order_relaxed);
+    }
+    ScopedAtomicCounter(const ScopedAtomicCounter&) = delete;
+    ScopedAtomicCounter& operator=(const ScopedAtomicCounter&) = delete;
+};
+
 } // namespace
 
 DeviceProxy::DeviceProxy(ID3D11Device* real, VSTCCore* core)
@@ -127,38 +140,49 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::QueryInterface(REFIID riid, void** ppv) {
         *ppv = static_cast<ID3D11Device*>(this);
         return S_OK;
     }
-    if (riid == __uuidof(ID3D11Device1) && real1_) {
+    if (riid == __uuidof(ID3D11Device1)) {
+        if (!real1_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef(); *ppv = static_cast<ID3D11Device1*>(this); return S_OK;
     }
-    if (riid == __uuidof(ID3D11Device2) && real2_) {
+    if (riid == __uuidof(ID3D11Device2)) {
+        if (!real2_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef(); *ppv = static_cast<ID3D11Device2*>(this); return S_OK;
     }
-    if (riid == __uuidof(ID3D11Device3) && real3_) {
+    if (riid == __uuidof(ID3D11Device3)) {
+        if (!real3_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef(); *ppv = static_cast<ID3D11Device3*>(this); return S_OK;
     }
-    if (riid == __uuidof(ID3D11Device4) && real4_) {
+    if (riid == __uuidof(ID3D11Device4)) {
+        if (!real4_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef(); *ppv = static_cast<ID3D11Device4*>(this); return S_OK;
     }
-    if (riid == __uuidof(ID3D11Device5) && real5_) {
+    if (riid == __uuidof(ID3D11Device5)) {
+        if (!real5_) { *ppv = nullptr; return E_NOINTERFACE; }
         AddRef(); *ppv = static_cast<ID3D11Device5*>(this); return S_OK;
     }
 
-    // DXGI device & ID3D11Multithread interfaces forward cleanly to the real device.
+    // DXGI device, multithread, debug, and video interfaces forward cleanly to the real device.
     if (riid == __uuidof(IDXGIDevice)       ||
         riid == __uuidof(IDXGIDevice1)      ||
         riid == __uuidof(IDXGIDevice2)      ||
         riid == __uuidof(IDXGIDevice3)      ||
         riid == __uuidof(IDXGIDevice4)      ||
         riid == __uuidof(ID3D11Multithread) ||
+        riid == __uuidof(ID3D10Multithread) ||
+        riid == __uuidof(ID3D11VideoDevice) ||
         riid == __uuidof(ID3D11InfoQueue)   ||
         riid == __uuidof(ID3D11Debug))
     {
         return real_->QueryInterface(riid, ppv);
     }
 
-    vstc::log::LogUnhandledIID("DeviceProxy", riid);
-    *ppv = nullptr;
-    return E_NOINTERFACE;
+    // Forward unknown / private driver interfaces (required by NVIDIA DLSS / NGX / NVAPI / OpenVR
+    // when unwrapping a proxy ID3D11Device) to the underlying runtime object.
+    const HRESULT hr = real_->QueryInterface(riid, ppv);
+    if (SUCCEEDED(hr)) {
+        vstc::log::LogUnhandledIID("DeviceProxy(fwd)", riid);
+    }
+    return hr;
 }
 
 ULONG STDMETHODCALLTYPE DeviceProxy::AddRef() {
@@ -220,13 +244,16 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
 
         std::vector<uint8_t> low_bcn;
         float ds_ms = 0.0f;
-        if (!core_->DownsampleColdMip(
-                desc.Format, desc.Width, desc.Height, low_w, low_h, div_shift,
-                mip0_compact.data(), static_cast<uint32_t>(mip0_compact.size()),
-                low_bcn, &ds_ms))
         {
-            core_->DiscardTrackedMip0(tex.get());
-            return E_FAIL;
+            ScopedAtomicCounter ds_guard(&core_->Activity().in_mip1_ds);
+            if (!core_->DownsampleColdMip(
+                    desc.Format, desc.Width, desc.Height, low_w, low_h, div_shift,
+                    mip0_compact.data(), static_cast<uint32_t>(mip0_compact.size()),
+                    low_bcn, &ds_ms))
+            {
+                core_->DiscardTrackedMip0(tex.get());
+                return E_FAIL;
+            }
         }
 
         D3D11_TEXTURE2D_DESC low_desc = desc;
@@ -240,7 +267,11 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
         low_init.SysMemSlicePitch = static_cast<UINT>(low_bcn.size());
 
         ID3D11Texture2D* tex_low = nullptr;
-        const HRESULT hr = real_->CreateTexture2D(&low_desc, &low_init, &tex_low);
+        HRESULT hr = E_FAIL;
+        {
+            ScopedAtomicCounter real_guard(&core_->Activity().in_real_create_tex);
+            hr = real_->CreateTexture2D(&low_desc, &low_init, &tex_low);
+        }
         if (FAILED(hr) || !tex_low) {
             core_->DiscardTrackedMip0(tex.get());
             return FAILED(hr) ? hr : E_FAIL;
@@ -268,7 +299,11 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
 
     const D3D11_SUBRESOURCE_DATA* low_init = pInitialData ? (pInitialData + 1) : nullptr;
     ID3D11Texture2D* tex_low = nullptr;
-    const HRESULT hr = real_->CreateTexture2D(&low_desc, low_init, &tex_low);
+    HRESULT hr = E_FAIL;
+    {
+        ScopedAtomicCounter real_guard(&core_->Activity().in_real_create_tex);
+        hr = real_->CreateTexture2D(&low_desc, low_init, &tex_low);
+    }
     if (FAILED(hr) || !tex_low) {
         return FAILED(hr) ? hr : E_FAIL;
     }
@@ -281,12 +316,9 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
 
     if (pInitialData && pInitialData[0].pSysMem) {
         core_->Stats().managed_initial_data.fetch_add(1, std::memory_order_relaxed);
-        std::vector<uint8_t> mip0_compact;
-        uint32_t mip0_pitch = 0;
-        CompactSubresource(pInitialData[0], desc.Format, desc.Width, desc.Height,
-                           mip0_compact, mip0_pitch);
 
         // Compute XXH3_64bits fingerprint directly with RowPitch stripping (normalized format family)
+        // BEFORE any Mip 0 copy so .ntcpak hits and >max_promote_dim textures pay zero heap/memcpy cost.
         const void* mip1_ptr = (desc.MipLevels >= 2) ? pInitialData[1].pSysMem : nullptr;
         const uint32_t mip1_pitch = (desc.MipLevels >= 2) ? pInitialData[1].SysMemPitch : 0u;
         const void* mip2_ptr = (desc.MipLevels >= 3) ? pInitialData[2].pSysMem : nullptr;
@@ -299,9 +331,36 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
             ? 0xFFFFFFFFu
             : ((1u << desc.MipLevels) - 1u);
 
+        // Check Phase 3 .ntcpak cold archive before allocating/copying Mip 0
+        NtcPakLookupResult pak_hit{};
+        if (core_->PakArchive().IsMounted() && tex->fingerprint != 0 &&
+            core_->PakArchive().Lookup(tex->fingerprint, pak_hit) && pak_hit.entry)
+        {
+            const auto cid = static_cast<ColdCodecId>(pak_hit.entry->codec_id);
+            const bool usable = (cid == ColdCodecId::Lz4RawBCn) ||
+                                (cid == ColdCodecId::VstcNeuralLatent && core_->HasNeuralDecoder()) ||
+                                (!core_->UseNoDx12() && core_->DX12Backend().IsReady());
+            if (usable) {
+                tex->has_cold_pak.store(true, std::memory_order_release);
+            }
+        }
+
+        const bool want_dump =
+            core_->Dumper().IsEnabled() && !core_->Dumper().ShouldSkipCapture(tex->fingerprint);
+        const uint32_t max_dim = std::max(desc.Width, desc.Height);
+        const bool want_lz4 =
+            !tex->has_cold_pak.load(std::memory_order_relaxed) &&
+            (max_dim <= core_->Settings().max_promote_dim || core_->Dumper().IsEnabled());
+
+        std::vector<uint8_t> mip0_compact;
+        uint32_t mip0_pitch = 0;
+        if (want_dump || want_lz4) {
+            CompactSubresource(pInitialData[0], desc.Format, desc.Width, desc.Height,
+                               mip0_compact, mip0_pitch);
+        }
+
         // Non-blocking async DDS dump (Phase 2) if dumping is active & not already dumped
-        if (core_->Dumper().IsEnabled() &&
-            !core_->Dumper().ShouldSkipCapture(tex->fingerprint))
+        if (want_dump)
         {
             std::vector<uint8_t> mip1_buf, mip2_buf;
             uint32_t p1 = 0, p2 = 0;
@@ -352,24 +411,8 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
             }
         }
 
-        // Check Phase 3 .ntcpak cold archive before paying CPU LZ4 memory cost
-        NtcPakLookupResult pak_hit{};
-        if (core_->PakArchive().IsMounted() && tex->fingerprint != 0 &&
-            core_->PakArchive().Lookup(tex->fingerprint, pak_hit) && pak_hit.entry)
-        {
-            const auto cid = static_cast<ColdCodecId>(pak_hit.entry->codec_id);
-            const bool usable = (cid == ColdCodecId::Lz4RawBCn) ||
-                                (cid == ColdCodecId::VstcNeuralLatent && core_->HasNeuralDecoder()) ||
-                                (!core_->UseNoDx12() && core_->DX12Backend().IsReady());
-            if (usable) {
-                tex->has_cold_pak.store(true, std::memory_order_release);
-            }
-        }
-
         // Phase 1 LZ4 cold cache (active whenever not served by .ntcpak and within promote cap)
-        const uint32_t max_dim = std::max(desc.Width, desc.Height);
-        if (!tex->has_cold_pak.load(std::memory_order_relaxed) &&
-            (max_dim <= core_->Settings().max_promote_dim || core_->Dumper().IsEnabled()))
+        if (want_lz4)
         {
             core_->TryCompressAndTrackMip0(
                 tex.get(), mip0_compact.data(),
@@ -393,9 +436,11 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateTexture2D(
     const D3D11_SUBRESOURCE_DATA* pInitialData,
     ID3D11Texture2D**             ppTexture2D)
 {
+    ScopedAtomicCounter tex_guard(core_ ? &core_->Activity().in_create_tex : nullptr);
     const bool has_init = (pInitialData != nullptr && pInitialData[0].pSysMem != nullptr);
     bool is_mip1 = false;
     if (!pDesc || !ppTexture2D || !core_ || !core_->CheckAndRecordManage(*pDesc, has_init, &is_mip1)) {
+        ScopedAtomicCounter real_guard(core_ ? &core_->Activity().in_real_create_tex : nullptr);
         return real_->CreateTexture2D(pDesc, pInitialData, ppTexture2D);
     }
 
@@ -405,6 +450,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateTexture2D(
         if (hr != E_OUTOFMEMORY) {
             VSTC_WARN("Device", "CreateTexture2D(tex_low) failed hr=0x%08x - falling back", hr);
         }
+        ScopedAtomicCounter real_guard(&core_->Activity().in_real_create_tex);
         return real_->CreateTexture2D(pDesc, pInitialData, ppTexture2D);
     }
 
@@ -419,6 +465,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateShaderResourceView(
     const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
     ID3D11ShaderResourceView**             ppSRView)
 {
+    ScopedAtomicCounter srv_guard(core_ ? &core_->Activity().in_create_srv : nullptr);
     if (!pResource || !ppSRView || !core_) {
         return real_->CreateShaderResourceView(pResource, pDesc, ppSRView);
     }
@@ -606,8 +653,10 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateTexture2D1(
     const D3D11_SUBRESOURCE_DATA* pInitialData,
     ID3D11Texture2D1**            ppTexture2D)
 {
+    ScopedAtomicCounter tex_guard(core_ ? &core_->Activity().in_create_tex : nullptr);
     if (!real3_) return E_NOINTERFACE;
     if (!pDesc1 || !ppTexture2D || pDesc1->TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED) {
+        ScopedAtomicCounter real_guard(core_ ? &core_->Activity().in_real_create_tex : nullptr);
         return real3_->CreateTexture2D1(pDesc1, pInitialData, ppTexture2D);
     }
 
@@ -623,14 +672,20 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateTexture2D1(
     desc.CPUAccessFlags = pDesc1->CPUAccessFlags;
     desc.MiscFlags      = pDesc1->MiscFlags;
 
-    if (!core_ || !core_->CheckAndRecordManage(desc)) {
+    const bool has_init = (pInitialData != nullptr && pInitialData[0].pSysMem != nullptr);
+    bool is_mip1 = false;
+    if (!core_ || !core_->CheckAndRecordManage(desc, has_init, &is_mip1)) {
+        ScopedAtomicCounter real_guard(core_ ? &core_->Activity().in_real_create_tex : nullptr);
         return real3_->CreateTexture2D1(pDesc1, pInitialData, ppTexture2D);
     }
 
     Texture2DProxy* proxy = nullptr;
-    const HRESULT hr = CreateManagedTexture2D(desc, pInitialData, &proxy);
+    const HRESULT hr = CreateManagedTexture2D(desc, pInitialData, &proxy, is_mip1);
     if (FAILED(hr) || !proxy) {
-        VSTC_WARN("Device", "CreateTexture2D1(tex_low) failed hr=0x%08x - falling back", hr);
+        if (hr != E_OUTOFMEMORY) {
+            VSTC_WARN("Device", "CreateTexture2D1(tex_low) failed hr=0x%08x - falling back", hr);
+        }
+        ScopedAtomicCounter real_guard(core_ ? &core_->Activity().in_real_create_tex : nullptr);
         return real3_->CreateTexture2D1(pDesc1, pInitialData, ppTexture2D);
     }
 

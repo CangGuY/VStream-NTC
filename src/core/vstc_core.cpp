@@ -3,7 +3,10 @@
 // ═══════════════════════════════════════════════════════════════════
 #include "core/vstc_core.h"
 
+#include <Psapi.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -42,7 +45,9 @@ const char* OutcomeName(FilterOutcome o) noexcept {
 }
 
 FilterOutcome ClassifyTexture2D(const D3D11_TEXTURE2D_DESC& desc) noexcept {
-    if (desc.Width < config::kMinManagedWidth || desc.Height < config::kMinManagedHeight)
+    if (desc.Width < config::kMinManagedWidth ||
+        desc.Height < config::kMinManagedHeight ||
+        std::max(desc.Width, desc.Height) < config::kMinManagedLongEdge)
         return FilterOutcome::SkipSize;
 
     constexpr UINT kDisallowedBind =
@@ -217,9 +222,80 @@ bool VSTCCore::CheckAndRecordManage(
 
 // ── Lifecycle ─────────────────────────────────────────────────────
 
+namespace {
+
+void PurgeDcsTerrainStandbyCache() noexcept {
+    std::error_code ec;
+    std::filesystem::path dll_dir = std::filesystem::path(GetDllDirectory()).lexically_normal();
+    if (dll_dir.filename().empty()) {
+        dll_dir = dll_dir.parent_path();
+    }
+    const std::filesystem::path dcs_root = dll_dir.parent_path();
+    const std::filesystem::path terrains_dir = dcs_root / L"Mods" / L"terrains";
+    if (!std::filesystem::is_directory(terrains_dir, ec)) {
+        return;
+    }
+
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    ::QueryPerformanceFrequency(&freq);
+    ::QueryPerformanceCounter(&t0);
+
+    uint32_t purged_count = 0;
+    const wchar_t* kSubDirs[3] = {L"surface", L"Map", L"Scenes"};
+
+    auto is_terrain_blob_ext = [](const std::filesystem::path& ext_p) noexcept -> bool {
+        std::wstring ext = ext_p.wstring();
+        for (wchar_t& ch : ext) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+            }
+        }
+        return ext == L".surface5" || ext == L".sup5" || ext == L".ng5" || ext == L".scn5";
+    };
+
+    for (const auto& terrain_entry : std::filesystem::directory_iterator(terrains_dir, ec)) {
+        if (ec || !terrain_entry.is_directory(ec)) continue;
+        for (const wchar_t* sub : kSubDirs) {
+            const std::filesystem::path sub_dir = terrain_entry.path() / sub;
+            if (!std::filesystem::is_directory(sub_dir, ec)) continue;
+            for (const auto& file_entry : std::filesystem::directory_iterator(sub_dir, ec)) {
+                if (ec || !file_entry.is_regular_file(ec)) continue;
+                const std::filesystem::path& p = file_entry.path();
+                if (!is_terrain_blob_ext(p.extension())) continue;
+
+                HANDLE h = ::CreateFileW(
+                    p.c_str(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_FLAG_NO_BUFFERING,
+                    nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    ::CloseHandle(h);
+                    ++purged_count;
+                }
+            }
+        }
+    }
+
+    if (purged_count > 0) {
+        ::QueryPerformanceCounter(&t1);
+        const double ms = (freq.QuadPart > 0)
+            ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart))
+            : 0.0;
+        VSTC_LOG("TerrainGuard", "Purged standby RAM cache for %u DCS terrain files (%.2f ms)",
+                 purged_count, ms);
+    }
+}
+
+} // namespace
+
 bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context) {
     if (initialised_) return true;
     if (!real_device || !real_context) return false;
+
+    entry::RearmCrashObserverVEH();
 
     real_device_  = real_device;
     real_context_ = real_context;
@@ -269,12 +345,18 @@ bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context
     real_context_->QueryInterface(__uuidof(ID3D11DeviceContext4),
                                   reinterpret_cast<void**>(real_context4_.ReleaseAndGetAddressOf()));
 
+    if (settings_.purge_terrain_cache) {
+        PurgeDcsTerrainStandbyCache();
+    }
+
     if (!settings_.pak_path.empty() && std::filesystem::exists(settings_.pak_path)) {
-        if (pak_archive_.Mount(settings_.pak_path)) {
-            VSTC_LOG("Pak", "Mounted %ls (%u assets, %.2f MB mmap)",
+        if (pak_archive_.Mount(settings_.pak_path, settings_.pak_mmap)) {
+            VSTC_LOG("Pak", "Mounted %ls (%u assets, %.2f MB file, %.2f MB RAM index, mmap=%s)",
                      settings_.pak_path.c_str(),
                      pak_archive_.EntryCount(),
-                     static_cast<double>(pak_archive_.MappedBytes()) / (1024.0 * 1024.0));
+                     static_cast<double>(pak_archive_.FileBytes()) / (1024.0 * 1024.0),
+                     static_cast<double>(pak_archive_.IndexBytes()) / (1024.0 * 1024.0),
+                     pak_archive_.IsPayloadMapped() ? "ON" : "OFF");
         } else {
             VSTC_WARN("Pak", "Failed to mount %ls (continuing with LZ4 fallback)", settings_.pak_path.c_str());
         }
@@ -314,6 +396,7 @@ bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context
     worker_.Start(real_device_, &pinned_, &pak_archive_,
                   UseNoDx12() ? nullptr : &dx12_backend_, &settings_, UseNoDx12());
     initialised_ = true;
+    StartWatchdog();
 
     VSTC_LOG("Core", "VStream-NTC initialized (Backend=%s, High=%.0f%%, Low=%.0f%%, Mip1Min=%u, Staging=%uMB, FrameBudget=%uMB, GpuBudget=%.1fms, PakAssets=%u, DX12=%s)",
              BackendName(),
@@ -331,6 +414,7 @@ bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context
 void VSTCCore::Shutdown() {
     if (!initialised_) return;
     initialised_ = false;
+    StopWatchdog();
 
     worker_.Stop();
 
@@ -650,8 +734,20 @@ void VSTCCore::IssueFrameFence(uint64_t frame) {
 void VSTCCore::OnPrePresent() {
     if (!initialised_) return;
 
+    struct PresentActivityGuard {
+        std::atomic<uint32_t>& ctr;
+        explicit PresentActivityGuard(std::atomic<uint32_t>& c) noexcept : ctr(c) {
+            ctr.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~PresentActivityGuard() noexcept {
+            ctr.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } present_guard(activity_.in_present);
+
     LARGE_INTEGER pre_t0{};
     ::QueryPerformanceCounter(&pre_t0);
+    render_tid_.store(::GetCurrentThreadId(), std::memory_order_relaxed);
+    last_present_qpc_.store(static_cast<uint64_t>(pre_t0.QuadPart), std::memory_order_release);
 
     const uint64_t frame = frame_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -1370,6 +1466,137 @@ void VSTCCore::LogTelemetryIfDue(uint64_t frame) {
              stats_.skip_mips.load(std::memory_order_relaxed),
              stats_.skip_bind_usage.load(std::memory_order_relaxed),
              stats_.skip_other.load(std::memory_order_relaxed));
+}
+
+void VSTCCore::StartWatchdog() {
+    std::lock_guard lock(watchdog_mutex_);
+    if (watchdog_thread_.joinable()) return;
+    watchdog_stop_ = false;
+    last_present_qpc_.store(0, std::memory_order_relaxed);
+    render_tid_.store(0, std::memory_order_relaxed);
+    watchdog_thread_ = std::thread([this]() { WatchdogLoop(); });
+}
+
+void VSTCCore::StopWatchdog() {
+    {
+        std::lock_guard lock(watchdog_mutex_);
+        watchdog_stop_ = true;
+    }
+    watchdog_cv_.notify_all();
+    if (watchdog_thread_.joinable()) {
+        watchdog_thread_.join();
+    }
+}
+
+void VSTCCore::WatchdogLoop() {
+    uint64_t last_reported_frame = 0;
+    uint64_t last_report_qpc     = 0;
+
+    for (;;) {
+        {
+            std::unique_lock lock(watchdog_mutex_);
+            watchdog_cv_.wait_for(lock, std::chrono::seconds(1), [this]() { return watchdog_stop_; });
+            if (watchdog_stop_) return;
+        }
+
+        const uint64_t frame = frame_counter_.load(std::memory_order_relaxed);
+        const uint64_t lp    = last_present_qpc_.load(std::memory_order_acquire);
+        if (frame == 0 || lp == 0 || qpc_freq_ == 0) continue;
+
+        LARGE_INTEGER now{};
+        ::QueryPerformanceCounter(&now);
+        const uint64_t now_qpc = static_cast<uint64_t>(now.QuadPart);
+        if (now_qpc <= lp) continue;
+
+        const double stalled_s = static_cast<double>(now_qpc - lp) / static_cast<double>(qpc_freq_);
+        if (stalled_s < 12.0) {
+            last_reported_frame = 0;
+            continue;
+        }
+        if (last_reported_frame == frame &&
+            last_report_qpc > 0 &&
+            (static_cast<double>(now_qpc - last_report_qpc) / static_cast<double>(qpc_freq_)) < 15.0)
+        {
+            continue;
+        }
+        last_reported_frame = frame;
+        last_report_qpc     = now_qpc;
+
+        // Sample render thread RIP non-destructively: ONLY Suspend -> GetThreadContext -> Resume
+        // with zero user-mode locks held while suspended (resolve module AFTER ResumeThread to
+        // avoid deadlocking on the Windows Loader Lock).
+        char rip_desc[160] = "unknown";
+        const DWORD rtid = render_tid_.load(std::memory_order_relaxed);
+        uintptr_t sampled_rip = 0;
+        bool got_rip = false;
+        if (rtid != 0 && rtid != ::GetCurrentThreadId()) {
+            HANDLE hthr = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, rtid);
+            if (hthr) {
+                if (::SuspendThread(hthr) != static_cast<DWORD>(-1)) {
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (::GetThreadContext(hthr, &ctx)) {
+                        sampled_rip = static_cast<uintptr_t>(ctx.Rip);
+                        got_rip = true;
+                    }
+                    ::ResumeThread(hthr);
+                }
+                ::CloseHandle(hthr);
+            }
+        }
+        if (got_rip) {
+            HMODULE hmod = nullptr;
+            if (::GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(sampled_rip), &hmod) && hmod)
+            {
+                char mod_path[MAX_PATH]{};
+                ::GetModuleFileNameA(hmod, mod_path, MAX_PATH);
+                const char* base = mod_path;
+                for (const char* p = mod_path; *p; ++p) {
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                }
+                const uintptr_t off = sampled_rip - reinterpret_cast<uintptr_t>(hmod);
+                std::snprintf(rip_desc, sizeof(rip_desc), "%s+0x%llX",
+                              base, static_cast<unsigned long long>(off));
+            } else {
+                std::snprintf(rip_desc, sizeof(rip_desc), "0x%llX",
+                              static_cast<unsigned long long>(sampled_rip));
+            }
+        }
+
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        double ws_mb = 0.0, priv_mb = 0.0;
+        if (::K32GetProcessMemoryInfo(::GetCurrentProcess(),
+                                      reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                                      sizeof(pmc)))
+        {
+            ws_mb   = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+            priv_mb = static_cast<double>(pmc.PrivateUsage)   / (1024.0 * 1024.0);
+        }
+
+        uint64_t stage_frame = 0;
+        const char* stage = vstc::log::GetLastStage(&stage_frame);
+        VSTC_WARN("Watchdog",
+                  "Present stalled %.1fs at Frame=%llu | RenderTID=%lu RenderRIP=%s | Stage=%s(f=%llu) | InProxy[createTex=%u realCreateTex=%u mip1Ds=%u createSrv=%u present=%u] | Managed=%zu Tex2D=%llu | RAM[WS=%.0fMB Commit=%.0fMB] VRAM_frac=%.1f%%",
+                  stalled_s,
+                  static_cast<unsigned long long>(frame),
+                  static_cast<unsigned long>(rtid),
+                  rip_desc,
+                  stage ? stage : "?",
+                  static_cast<unsigned long long>(stage_frame),
+                  activity_.in_create_tex.load(std::memory_order_relaxed),
+                  activity_.in_real_create_tex.load(std::memory_order_relaxed),
+                  activity_.in_mip1_ds.load(std::memory_order_relaxed),
+                  activity_.in_create_srv.load(std::memory_order_relaxed),
+                  activity_.in_present.load(std::memory_order_relaxed),
+                  registry_.Count(),
+                  static_cast<unsigned long long>(stats_.total_tex2d.load(std::memory_order_relaxed)),
+                  ws_mb, priv_mb,
+                  last_vram_fraction_.load(std::memory_order_relaxed) * 100.0);
+    }
 }
 
 } // namespace vstc

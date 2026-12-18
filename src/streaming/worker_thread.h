@@ -90,6 +90,7 @@ private:
     std::mutex              wake_mutex_;
     std::condition_variable wake_cv_;
 
+    std::vector<uint8_t>    pak_payload_scratch_;
     std::vector<uint8_t>    cpu_vnl_scratch_;
     std::vector<uint8_t>    cpu_rgba_scratch_;
     std::vector<uint8_t>    cpu_bcn_scratch_;
