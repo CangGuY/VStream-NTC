@@ -86,6 +86,9 @@ struct ManagedTexture {
     // Set for static MipLevels==1 IMMUTABLE textures whose tex_low is a GPU-downsampled
     // half/quarter-res single-mip texture instead of Mip 1..N-1.
     bool                      is_downsampled_mip1 = false;
+    // Set for permanent static Mip 0 stripped assets (Texture2DArray or multi-mip RGBA8):
+    // kept at Mip 1..N-1 with zero LZ4 RAM cost and never promoted to Hot_FullMip.
+    bool                      is_static_cold      = false;
     uint32_t                  low_width           = 0;
     uint32_t                  low_height          = 0;
 
@@ -96,6 +99,7 @@ struct ManagedTexture {
     std::atomic<bool>         dumped_to_disk{false};
 
     [[nodiscard]] bool CanPromote() const noexcept {
+        if (is_static_cold) return false;
         return mip0_ready.load(std::memory_order_acquire) ||
                has_cold_pak.load(std::memory_order_acquire);
     }

@@ -14,8 +14,11 @@ inline constexpr uint32_t kMinManagedHeight     = 512;
 inline constexpr uint32_t kMinManagedLongEdge   = 1024;
 inline constexpr uint32_t kMinMipLevels         = 2;   // Need ≥2 so stripping Mip0 leaves ≥1
 inline constexpr uint32_t kDefaultMip1MinDim    = 2048; // Default min max(W,H) for mips=1 management
-inline constexpr uint32_t kRequiredArraySize    = 1;    // No texture arrays
+inline constexpr uint32_t kRequiredArraySize    = 1;    // Required for dynamic Mip0 promotion / mip1
+inline constexpr uint32_t kMaxManagedArraySize  = 256;  // Static Mip0 stripping for DCS Texture2DArray
 inline constexpr uint32_t kRequiredSampleCount  = 1;    // No MSAA
+inline constexpr uint32_t kVrPresentStallMs     = 250;  // Activate VR Flush/Context tick after 250ms without desktop Present
+inline constexpr uint32_t kVrFallbackTickHz     = 60;   // Max VR fallback tick rate (Hz)
 
 // ── VRAM watermark thresholds (fraction of adapter dedicated budget) ─
 //    高水位 82% → 开始按 LRU 淘汰 Hot_FullMip → Cold_LowMip

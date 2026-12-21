@@ -81,16 +81,34 @@ inline constexpr bool IsSupportedBCn(DXGI_FORMAT fmt) noexcept {
     return BlockByteSize(fmt) > 0;
 }
 
-// ── Row pitch in bytes for a BCn-compressed mip ───────────────────
-//  row_pitch = ceil(width / 4) * block_byte_size
+// ── Uncompressed RGBA8 formats supported for static Mip 0 stripping ─
+inline constexpr bool IsSupportedStaticRGBA8(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ── Row pitch in bytes for a BCn-compressed mip (or RGBA8) ────────
+//  BCn: row_pitch = ceil(width / 4) * block_byte_size
+//  RGBA8: row_pitch = width * 4
 inline uint32_t RowPitch(DXGI_FORMAT fmt, uint32_t width) noexcept {
+    if (IsSupportedStaticRGBA8(fmt)) {
+        return std::max(1u, width) * 4u;
+    }
     const uint32_t blocks_x = std::max(1u, (width + 3u) / 4u);
     return blocks_x * BlockByteSize(fmt);
 }
 
-// ── Total byte size of a single BCn mip slice ─────────────────────
-//  size = ceil(width/4) * ceil(height/4) * block_byte_size
+// ── Total byte size of a single mip slice (BCn or static RGBA8) ───
 inline uint32_t SliceSize(DXGI_FORMAT fmt, uint32_t width, uint32_t height) noexcept {
+    if (IsSupportedStaticRGBA8(fmt)) {
+        return std::max(1u, width) * std::max(1u, height) * 4u;
+    }
     const uint32_t blocks_x = std::max(1u, (width + 3u) / 4u);
     const uint32_t blocks_y = std::max(1u, (height + 3u) / 4u);
     return blocks_x * blocks_y * BlockByteSize(fmt);

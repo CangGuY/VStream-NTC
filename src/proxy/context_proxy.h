@@ -212,9 +212,7 @@ public:
     }
 
     // ── Output Merger ─────────────────────────────────────────────
-    void STDMETHODCALLTYPE OMSetRenderTargets(UINT n, ID3D11RenderTargetView* const* rt, ID3D11DepthStencilView* ds) override {
-        real_->OMSetRenderTargets(n, rt, ds);
-    }
+    void STDMETHODCALLTYPE OMSetRenderTargets(UINT n, ID3D11RenderTargetView* const* rt, ID3D11DepthStencilView* ds) override;
     void STDMETHODCALLTYPE OMSetRenderTargetsAndUnorderedAccessViews(
         UINT nr, ID3D11RenderTargetView* const* rt, ID3D11DepthStencilView* ds,
         UINT us, UINT nu, ID3D11UnorderedAccessView* const* ua, const UINT* ic) override {
@@ -280,7 +278,7 @@ public:
     void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList* cl, BOOL rs) override;
     HRESULT STDMETHODCALLTYPE FinishCommandList(BOOL rd, ID3D11CommandList** cl) override;
     void STDMETHODCALLTYPE ClearState() override;
-    void STDMETHODCALLTYPE Flush()      override { real_->Flush(); }
+    void STDMETHODCALLTYPE Flush()      override;
     D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType()         override { return real_->GetType(); }
     UINT                      STDMETHODCALLTYPE GetContextFlags() override { return real_->GetContextFlags(); }
 
@@ -524,9 +522,7 @@ public:
     // ═══════════════════════════════════════════════════════════════
     //  ID3D11DeviceContext3
     // ═══════════════════════════════════════════════════════════════
-    void STDMETHODCALLTYPE Flush1(D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent) override {
-        if (real3_) real3_->Flush1(ContextType, hEvent);
-    }
+    void STDMETHODCALLTYPE Flush1(D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent) override;
     void STDMETHODCALLTYPE SetHardwareProtectionState(BOOL HwProtectionEnable) override {
         if (real3_) real3_->SetHardwareProtectionState(HwProtectionEnable);
     }
@@ -571,6 +567,7 @@ private:
     ID3D11DeviceContext4* real4_        = nullptr;
     VSTCCore*             core_;
     bool                  is_immediate_ = true;
+    uint32_t              vr_om_counter_ = 0;
     std::atomic<ULONG>    ref_count_{1};
 };
 

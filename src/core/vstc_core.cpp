@@ -180,6 +180,53 @@ bool VSTCCore::CanManageMip1(const D3D11_TEXTURE2D_DESC& desc, bool has_initial_
     return true;
 }
 
+bool VSTCCore::CanManageStaticArrayOrRgba8(
+    const D3D11_TEXTURE2D_DESC& desc,
+    bool                        has_initial_data) const noexcept
+{
+    if (!has_initial_data)
+        return false;
+    if (desc.Width < config::kMinManagedWidth ||
+        desc.Height < config::kMinManagedHeight ||
+        std::max(desc.Width, desc.Height) < config::kMinManagedLongEdge)
+        return false;
+    if (desc.MipLevels < config::kMinMipLevels)
+        return false;
+    if (desc.SampleDesc.Count != config::kRequiredSampleCount)
+        return false;
+    if (desc.BindFlags != D3D11_BIND_SHADER_RESOURCE)
+        return false;
+    if (desc.Usage != D3D11_USAGE_IMMUTABLE && desc.Usage != D3D11_USAGE_DEFAULT)
+        return false;
+    if (desc.MiscFlags != 0u)
+        return false;
+
+    const bool is_bcn   = bcn::IsSupportedBCn(desc.Format);
+    const bool is_rgba8 = bcn::IsSupportedStaticRGBA8(desc.Format);
+    if (!is_bcn && !is_rgba8)
+        return false;
+
+    if (is_bcn) {
+        if (!settings_.manage_tex_arrays)
+            return false;
+        if (desc.ArraySize <= config::kRequiredArraySize ||
+            desc.ArraySize > config::kMaxManagedArraySize)
+            return false;
+        if ((desc.Width % 8u) != 0u || (desc.Height % 8u) != 0u)
+            return false;
+        return true;
+    }
+
+    // Static multi-mip RGBA8 (ArraySize >= 1)
+    if (!settings_.manage_rgba8)
+        return false;
+    if (desc.ArraySize < 1u || desc.ArraySize > config::kMaxManagedArraySize)
+        return false;
+    if ((desc.Width % 2u) != 0u || (desc.Height % 2u) != 0u)
+        return false;
+    return true;
+}
+
 bool VSTCCore::CheckAndRecordManage(
     const D3D11_TEXTURE2D_DESC& desc,
     bool                        has_initial_data,
@@ -199,6 +246,10 @@ bool VSTCCore::CheckAndRecordManage(
             stats_.skip_bind_usage.fetch_add(1, std::memory_order_relaxed);
             return false;
         case FilterOutcome::SkipBcn:
+            if (CanManageStaticArrayOrRgba8(desc, has_initial_data)) {
+                stats_.managed.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
             stats_.skip_bcn.fetch_add(1, std::memory_order_relaxed);
             LogLargeSkippedSampleIfInteresting(desc, outcome);
             return false;
@@ -214,6 +265,10 @@ bool VSTCCore::CheckAndRecordManage(
             return false;
         case FilterOutcome::SkipOther:
         default:
+            if (CanManageStaticArrayOrRgba8(desc, has_initial_data)) {
+                stats_.managed.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
             stats_.skip_other.fetch_add(1, std::memory_order_relaxed);
             LogLargeSkippedSampleIfInteresting(desc, outcome);
             return false;
@@ -330,6 +385,9 @@ bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context
     active_slice_          = {};
 
     settings_ = LoadRuntimeSettings();
+    lru_.SetWatermarks(settings_.vram_high_watermark, settings_.vram_low_watermark);
+    last_real_present_qpc_.store(0, std::memory_order_relaxed);
+    vr_tick_busy_.clear(std::memory_order_relaxed);
 
     vram_.Init(real_device_);
 
@@ -398,11 +456,14 @@ bool VSTCCore::Init(ID3D11Device* real_device, ID3D11DeviceContext* real_context
     initialised_ = true;
     StartWatchdog();
 
-    VSTC_LOG("Core", "VStream-NTC initialized (Backend=%s, High=%.0f%%, Low=%.0f%%, Mip1Min=%u, Staging=%uMB, FrameBudget=%uMB, GpuBudget=%.1fms, PakAssets=%u, DX12=%s)",
+    VSTC_LOG("Core", "VStream-NTC initialized (Backend=%s, High=%.0f%%, Low=%.0f%%, Mip1Min=%u, TexArr=%s, RGBA8=%s, VrTick=%s, Staging=%uMB, FrameBudget=%uMB, GpuBudget=%.1fms, PakAssets=%u, DX12=%s)",
              BackendName(),
-             config::kVRAMHighWatermark * 100.f,
-             config::kVRAMLowWatermark * 100.f,
+             settings_.vram_high_watermark * 100.f,
+             settings_.vram_low_watermark * 100.f,
              settings_.mip1_min_dim,
+             settings_.manage_tex_arrays ? "ON" : "OFF",
+             settings_.manage_rgba8 ? "ON" : "OFF",
+             settings_.vr_flush_tick ? "ON" : "OFF",
              staging_.UsedBytes() / (1024u * 1024u),
              settings_.frame_budget_bytes / (1024u * 1024u),
              settings_.gpu_budget_ms,
@@ -520,8 +581,9 @@ void VSTCCore::ReleaseManagedRef(ManagedTexture* tex) {
 
     if (auto* tf = tex->tex_full.exchange(nullptr, std::memory_order_acq_rel)) {
         const auto& orig = tex->original_desc;
-        const uint64_t full_bytes = bcn::TotalMipChainSize(
-            orig.Format, orig.Width, orig.Height, orig.MipLevels);
+        const uint64_t full_bytes = bcn::TotalMipChainSize64(
+            orig.Format, orig.Width, orig.Height, orig.MipLevels) *
+            std::max<uint64_t>(1ull, orig.ArraySize);
         if (initialised_) deferred_.Enqueue(tf, frame, full_bytes);
         else              tf->Release();
     }
@@ -537,13 +599,14 @@ void VSTCCore::ReleaseManagedRef(ManagedTexture* tex) {
 
     if (tex->tex_low) {
         const auto& orig = tex->original_desc;
+        const uint64_t arr = std::max<uint64_t>(1ull, orig.ArraySize);
         const uint64_t low_bytes = tex->is_downsampled_mip1
-            ? bcn::SliceSize(orig.Format, tex->low_width, tex->low_height)
+            ? (static_cast<uint64_t>(bcn::SliceSize(orig.Format, tex->low_width, tex->low_height)) * arr)
             : ((orig.MipLevels > 1u)
-                ? bcn::TotalMipChainSize(orig.Format,
-                                         bcn::MipWidth(orig.Width, 1),
-                                         bcn::MipHeight(orig.Height, 1),
-                                         orig.MipLevels - 1u)
+                ? (bcn::TotalMipChainSize64(orig.Format,
+                                            bcn::MipWidth(orig.Width, 1),
+                                            bcn::MipHeight(orig.Height, 1),
+                                            orig.MipLevels - 1u) * arr)
                 : 0ull);
         if (initialised_) deferred_.Enqueue(tex->tex_low, frame, low_bytes);
         else              tex->tex_low->Release();
@@ -731,7 +794,35 @@ void VSTCCore::IssueFrameFence(uint64_t frame) {
     }
 }
 
-void VSTCCore::OnPrePresent() {
+void VSTCCore::MaybeTickVrFrame() noexcept {
+    if (!initialised_ || !settings_.vr_flush_tick || qpc_freq_ == 0)
+        return;
+    if (activity_.in_present.load(std::memory_order_relaxed) != 0)
+        return;
+
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    const uint64_t now_qpc = static_cast<uint64_t>(now.QuadPart);
+
+    // Stay completely passive while desktop IDXGISwapChain::Present is actively firing.
+    const uint64_t last_real = last_real_present_qpc_.load(std::memory_order_relaxed);
+    const uint64_t stall_ticks = (qpc_freq_ * config::kVrPresentStallMs) / 1000ull;
+    if (last_real != 0 && now_qpc > last_real && (now_qpc - last_real) < stall_ticks)
+        return;
+
+    // Throttle VR fallback ticks to <= kVrFallbackTickHz (60 Hz) even if multiple Flushes occur per eye.
+    const uint64_t last_tick = last_present_qpc_.load(std::memory_order_relaxed);
+    const uint64_t min_interval = std::max<uint64_t>(1ull, qpc_freq_ / config::kVrFallbackTickHz);
+    if (last_tick != 0 && now_qpc > last_tick && (now_qpc - last_tick) < min_interval)
+        return;
+
+    if (vr_tick_busy_.test_and_set(std::memory_order_acquire))
+        return;
+    OnPrePresent(false);
+    vr_tick_busy_.clear(std::memory_order_release);
+}
+
+void VSTCCore::OnPrePresent(bool from_real_present) {
     if (!initialised_) return;
 
     struct PresentActivityGuard {
@@ -746,8 +837,12 @@ void VSTCCore::OnPrePresent() {
 
     LARGE_INTEGER pre_t0{};
     ::QueryPerformanceCounter(&pre_t0);
+    const uint64_t t0_qpc = static_cast<uint64_t>(pre_t0.QuadPart);
     render_tid_.store(::GetCurrentThreadId(), std::memory_order_relaxed);
-    last_present_qpc_.store(static_cast<uint64_t>(pre_t0.QuadPart), std::memory_order_release);
+    last_present_qpc_.store(t0_qpc, std::memory_order_release);
+    if (from_real_present) {
+        last_real_present_qpc_.store(t0_qpc, std::memory_order_release);
+    }
 
     const uint64_t frame = frame_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -790,7 +885,7 @@ void VSTCCore::OnPrePresent() {
             lru_cooldown_active_ = lru_.IsPressureLocked();
             const bool pause = lru_cooldown_active_ ||
                 tdr_paused ||
-                (frac >= static_cast<double>(config::kVRAMUpgradePauseWatermark));
+                (frac >= static_cast<double>(settings_.vram_pause_watermark));
             upgrade_paused_.store(pause, std::memory_order_release);
 
             const bool no_pending_work =
@@ -805,7 +900,7 @@ void VSTCCore::OnPrePresent() {
                 dx12_backend_.PoolAllocatedBytes() > 0 &&
                 no_pending_work &&
                 (lru_cooldown_active_ ||
-                 frac >= static_cast<double>(config::kVRAMHighWatermark) ||
+                 frac >= static_cast<double>(settings_.vram_high_watermark) ||
                  dx12_idle_frames >= config::kDx12IdleTrimFrames);
             const bool trim_staging =
                 no_pending_work &&
@@ -1037,9 +1132,9 @@ void VSTCCore::DrainCompletedUpgrades(uint64_t frame, bool tdr_paused) {
     const uint64_t projected = (vram_info.usage_bytes > pending)
         ? (vram_info.usage_bytes - pending) : 0;
     const uint64_t high_bytes = static_cast<uint64_t>(
-        static_cast<double>(vram_info.budget_bytes) * config::kVRAMHighWatermark);
+        static_cast<double>(vram_info.budget_bytes) * settings_.vram_high_watermark);
     const uint64_t low_bytes = static_cast<uint64_t>(
-        static_cast<double>(vram_info.budget_bytes) * config::kVRAMLowWatermark);
+        static_cast<double>(vram_info.budget_bytes) * settings_.vram_low_watermark);
     const bool vram_tight = lru_.IsPressureLocked() ||
         (vram_info.budget_bytes > 0 && projected >= high_bytes);
     const uint32_t max_uploads_this_frame =
@@ -1420,10 +1515,11 @@ void VSTCCore::LogTelemetryIfDue(uint64_t frame) {
             case TextureState::Hot_FullMip: ++hot;  break;
         }
         if (st != TextureState::Hot_FullMip) {
-            const uint64_t full_s = bcn::SliceSize(
-                tex->original_desc.Format, tex->original_desc.Width, tex->original_desc.Height);
+            const uint64_t arr = std::max<uint64_t>(1ull, tex->original_desc.ArraySize);
+            const uint64_t full_s = static_cast<uint64_t>(bcn::SliceSize(
+                tex->original_desc.Format, tex->original_desc.Width, tex->original_desc.Height)) * arr;
             const uint64_t low_s = tex->is_downsampled_mip1
-                ? bcn::SliceSize(tex->original_desc.Format, tex->low_width, tex->low_height)
+                ? (static_cast<uint64_t>(bcn::SliceSize(tex->original_desc.Format, tex->low_width, tex->low_height)) * arr)
                 : 0ull;
             vram_saved_bytes += (full_s > low_s) ? (full_s - low_s) : 0ull;
         }

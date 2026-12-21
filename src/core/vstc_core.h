@@ -64,9 +64,11 @@ public:
     void Shutdown();
     [[nodiscard]] bool IsInitialised() const noexcept { return initialised_; }
 
-    // ── Per-frame tick (called from SwapChainProxy::Present) ──────
-    //  Returns the real Present HRESULT.
-    void OnPrePresent();
+    // ── Per-frame tick (called from SwapChainProxy::Present or VR fallback) ─
+    void OnPrePresent(bool from_real_present = true);
+    // Called from immediate-context Flush / ExecuteCommandList / OMSetRenderTargets
+    // when OpenXR VR stops calling desktop IDXGISwapChain::Present.
+    void MaybeTickVrFrame() noexcept;
 
     // ── Subsystem accessors ───────────────────────────────────────
     TextureRegistry&      Registry()      noexcept { return registry_; }
@@ -175,6 +177,7 @@ public:
     //  Returns true if a texture desc qualifies for managed mip stripping.
     static bool ShouldManage(const D3D11_TEXTURE2D_DESC& desc) noexcept;
     bool CanManageMip1(const D3D11_TEXTURE2D_DESC& desc, bool has_initial_data) const noexcept;
+    bool CanManageStaticArrayOrRgba8(const D3D11_TEXTURE2D_DESC& desc, bool has_initial_data) const noexcept;
     bool CheckAndRecordManage(
         const D3D11_TEXTURE2D_DESC& desc,
         bool                        has_initial_data = false,
@@ -294,6 +297,8 @@ private:
     bool                  initialised_           = false;
     ActivityCounters      activity_;
     std::atomic<uint64_t> last_present_qpc_{0};
+    std::atomic<uint64_t> last_real_present_qpc_{0};
+    std::atomic_flag      vr_tick_busy_ = ATOMIC_FLAG_INIT;
     std::atomic<DWORD>    render_tid_{0};
     std::mutex            watchdog_mutex_;
     std::condition_variable watchdog_cv_;

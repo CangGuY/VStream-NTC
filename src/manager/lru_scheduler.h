@@ -35,6 +35,13 @@ namespace vstc {
 
 class LRUScheduler {
 public:
+    void SetWatermarks(float high, float low) noexcept {
+        high_watermark_ = std::clamp(high, 0.40f, 0.95f);
+        low_watermark_  = std::clamp(low, 0.30f, std::max(0.30f, high_watermark_ - 0.04f));
+    }
+    [[nodiscard]] float HighWatermark() const noexcept { return high_watermark_; }
+    [[nodiscard]] float LowWatermark()  const noexcept { return low_watermark_; }
+
     uint32_t RunEviction(
         VRAMMonitor&          vram,
         TextureRegistry&      registry,
@@ -59,9 +66,9 @@ public:
             return 0;
 
         const uint64_t high_bytes = static_cast<uint64_t>(
-            static_cast<double>(info.budget_bytes) * config::kVRAMHighWatermark);
+            static_cast<double>(info.budget_bytes) * high_watermark_);
         const uint64_t low_bytes = static_cast<uint64_t>(
-            static_cast<double>(info.budget_bytes) * config::kVRAMLowWatermark);
+            static_cast<double>(info.budget_bytes) * low_watermark_);
 
         const uint64_t pending = deferred.PendingBytes();
         const uint64_t unreleased_vram = deferred.UnreleasedVramBytes();
@@ -92,7 +99,7 @@ public:
                          info.usage_fraction * 100.f,
                          static_cast<double>(pending) / (1024.0 * 1024.0),
                          static_cast<double>(unreleased_vram) / (1024.0 * 1024.0),
-                         config::kVRAMHighWatermark * 100.f);
+                         high_watermark_ * 100.f);
 
                 std::sort(candidates_.begin(), candidates_.end(),
                     [](const ManagedTexture* a, const ManagedTexture* b) {
@@ -117,7 +124,7 @@ public:
                     VSTC_LOG("LRU", "Evicted %u textures; projected VRAM now %.1f%% (target %.0f%%, cooldown %lluf/%llums)",
                              evicted,
                              static_cast<double>(projected) * 100.0 / static_cast<double>(info.budget_bytes),
-                             config::kVRAMLowWatermark * 100.f,
+                             low_watermark_ * 100.f,
                              static_cast<unsigned long long>(config::kGlobalEvictCooldownFrames),
                              static_cast<unsigned long long>(config::kGlobalEvictCooldownMs));
                 }
@@ -169,16 +176,16 @@ private:
         if (info.budget_bytes == 0) return;
 
         const uint64_t high_bytes = static_cast<uint64_t>(
-            static_cast<double>(info.budget_bytes) * config::kVRAMHighWatermark);
+            static_cast<double>(info.budget_bytes) * high_watermark_);
         const uint64_t low_bytes = static_cast<uint64_t>(
-            static_cast<double>(info.budget_bytes) * config::kVRAMLowWatermark);
+            static_cast<double>(info.budget_bytes) * low_watermark_);
 
         if (evicted_now > 0 || projected >= high_bytes || info.usage_bytes >= high_bytes) {
             if (!vram_pressure_lock_.load(std::memory_order_relaxed)) {
                 VSTC_LOG("LRU", "VRAM pressure lock ENGAGED (projected=%.1f%%, raw=%.1f%%) -> halting upgrades until physical VRAM < %.0f%% for %u frames",
                          static_cast<double>(projected) * 100.0 / static_cast<double>(info.budget_bytes),
                          info.usage_fraction * 100.f,
-                         config::kVRAMLowWatermark * 100.f,
+                         low_watermark_ * 100.f,
                          config::kVRAMPressureUnlockFrames);
             }
             vram_pressure_lock_.store(true, std::memory_order_release);
@@ -187,7 +194,7 @@ private:
         }
 
         if (vram_pressure_lock_.load(std::memory_order_relaxed)) {
-            // Release ONLY once real physical OS usage & projected usage remain < 72% continuously.
+            // Release ONLY once real physical OS usage & projected usage remain < low_watermark_ continuously.
             if (info.usage_bytes < low_bytes && projected < low_bytes) {
                 ++below_low_streak_;
                 if (below_low_streak_ >= config::kVRAMPressureUnlockFrames) {
@@ -195,7 +202,7 @@ private:
                     below_low_streak_ = 0;
                     VSTC_LOG("LRU", "VRAM pressure lock RELEASED (physical VRAM %.1f%% < %.0f%% for %u consecutive frames)",
                              info.usage_fraction * 100.f,
-                             config::kVRAMLowWatermark * 100.f,
+                             low_watermark_ * 100.f,
                              config::kVRAMPressureUnlockFrames);
                 }
             } else {
@@ -207,7 +214,8 @@ private:
     uint64_t EvictOne(ManagedTexture* tex, DeferredReleaseQueue& deferred, uint64_t frame, uint64_t now_ms) {
         const auto& orig = tex->original_desc;
         const uint64_t full_bytes = bcn::TotalMipChainSize64(
-            orig.Format, orig.Width, orig.Height, orig.MipLevels);
+            orig.Format, orig.Width, orig.Height, orig.MipLevels) *
+            std::max<uint64_t>(1ull, orig.ArraySize);
 
         {
             std::lock_guard lock(tex->srv_mutex);
@@ -233,6 +241,8 @@ private:
         return tf ? full_bytes : 0;
     }
 
+    float                        high_watermark_      = config::kVRAMHighWatermark;
+    float                        low_watermark_       = config::kVRAMLowWatermark;
     std::atomic<bool>            vram_pressure_lock_{false};
     uint32_t                     below_low_streak_    = 0;
     uint64_t                     last_eviction_frame_ = 0;

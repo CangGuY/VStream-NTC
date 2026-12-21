@@ -21,9 +21,20 @@ max_promote_dim = 4096
 # System-RAM cap for Tier 2 LZ4 Mip-0 cold cache (MB):
 lz4_ram_max_mb = 2048
 
-# Per-frame upload & GPU codec guardrails:
-frame_budget_mb = 16
-gpu_budget_ms = 2.5
+# Static Mip-0 stripping for DCS Texture2DArray (saves ~700 MB VRAM) and multi-mip RGBA8 (~90 MB):
+manage_tex_arrays = true
+manage_rgba8 = true
+
+# VR frame tick fallback when OpenXR stops calling desktop IDXGISwapChain::Present:
+vr_flush_tick = true
+
+# VRAM LRU hysteresis watermarks (% of DXGI budget; 68/55 leaves headroom for SteamVR/OpenXR compositor):
+vram_high_pct = 68
+vram_low_pct = 55
+
+# Per-frame upload & GPU codec guardrails (tight VR defaults to avoid frame-time spikes):
+frame_budget_mb = 2
+gpu_budget_ms = 0.8
 
 # Optional live texture dump (disabled by default):
 dump = false

@@ -291,13 +291,29 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
         return S_OK;
     }
 
-    // Build downgraded description: strip Mip 0 -> keep Mip 1..N-1.
+    // Build downgraded description: strip Mip 0 -> keep Mip 1..N-1 (for both 2D and Texture2DArray).
     D3D11_TEXTURE2D_DESC low_desc = desc;
     low_desc.Width     = std::max(1u, desc.Width >> 1);
     low_desc.Height    = std::max(1u, desc.Height >> 1);
     low_desc.MipLevels = desc.MipLevels - 1u;
 
-    const D3D11_SUBRESOURCE_DATA* low_init = pInitialData ? (pInitialData + 1) : nullptr;
+    std::vector<D3D11_SUBRESOURCE_DATA> low_init_vec;
+    const D3D11_SUBRESOURCE_DATA* low_init = nullptr;
+    if (pInitialData) {
+        if (desc.ArraySize <= 1u) {
+            low_init = pInitialData + 1;
+        } else {
+            low_init_vec.resize(static_cast<std::size_t>(desc.ArraySize) * low_desc.MipLevels);
+            for (UINT s = 0; s < desc.ArraySize; ++s) {
+                for (UINT m = 0; m < low_desc.MipLevels; ++m) {
+                    low_init_vec[static_cast<std::size_t>(s) * low_desc.MipLevels + m] =
+                        pInitialData[static_cast<std::size_t>(s) * desc.MipLevels + (m + 1u)];
+                }
+            }
+            low_init = low_init_vec.data();
+        }
+    }
+
     ID3D11Texture2D* tex_low = nullptr;
     HRESULT hr = E_FAIL;
     {
@@ -308,13 +324,20 @@ HRESULT DeviceProxy::CreateManagedTexture2D(
         return FAILED(hr) ? hr : E_FAIL;
     }
 
+    const bool is_static_cold = (desc.ArraySize > 1u) || !bcn::IsSupportedBCn(desc.Format);
+
     auto tex = std::make_unique<ManagedTexture>();
-    tex->id            = core_->NextTextureId();
-    tex->original_desc = desc;
-    tex->tex_low       = tex_low;
+    tex->id             = core_->NextTextureId();
+    tex->original_desc  = desc;
+    tex->tex_low        = tex_low;
+    tex->is_static_cold = is_static_cold;
     tex->state.store(TextureState::Cold_LowMip, std::memory_order_relaxed);
 
-    if (pInitialData && pInitialData[0].pSysMem) {
+    if (is_static_cold) {
+        // Permanent static Mip 0 strip (Texture2DArray / multi-mip RGBA8):
+        // zero LZ4 RAM cost and never promoted to Hot_FullMip.
+        core_->Stats().managed_initial_data.fetch_add(1, std::memory_order_relaxed);
+    } else if (pInitialData && pInitialData[0].pSysMem) {
         core_->Stats().managed_initial_data.fetch_add(1, std::memory_order_relaxed);
 
         // Compute XXH3_64bits fingerprint directly with RowPitch stripping (normalized format family)

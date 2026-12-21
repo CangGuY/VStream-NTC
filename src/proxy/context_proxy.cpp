@@ -440,9 +440,19 @@ void ContextProxy::UpdateSubresourceImpl(
         return;
     }
 
-    const UINT mip = sub;  // ArraySize == 1 guaranteed by ShouldManage
-    if (mip >= tex->original_desc.MipLevels)
+    const UINT orig_mips = std::max<UINT>(1u, tex->original_desc.MipLevels);
+    const UINT arr_size  = std::max<UINT>(1u, tex->original_desc.ArraySize);
+    const UINT slice     = sub / orig_mips;
+    const UINT mip       = sub % orig_mips;
+    if (slice >= arr_size || mip >= orig_mips)
         return;
+
+    if (tex->is_static_cold) {
+        if (mip == 0u || orig_mips <= 1u) return;
+        const UINT low_sub = slice * (orig_mips - 1u) + (mip - 1u);
+        real_->UpdateSubresource(tex->tex_low, low_sub, box, data, row, depth);
+        return;
+    }
 
     InvalidateStaleUpgradeOnWrite(tex, core_);
 
@@ -503,12 +513,20 @@ void ContextProxy::CopySubresourceRegionImpl(
         return;
     }
 
-    // Source is managed (uncommon clone/readback): remap ssub → tex_low[ssub-1] or tex_full
+    // Source is managed (uncommon clone/readback): remap ssub (slice*mips + mip) → tex_low or tex_full
     if (!dst_tex && src_tex) {
         if (auto* tf = src_tex->tex_full.load(std::memory_order_acquire)) {
             real_->CopySubresourceRegion(dst, dsub, dx, dy, dz, tf, ssub, box);
-        } else if (!src_tex->is_downsampled_mip1 && ssub >= 1u) {
-            real_->CopySubresourceRegion(dst, dsub, dx, dy, dz, src_tex->tex_low, ssub - 1u, box);
+        } else if (!src_tex->is_downsampled_mip1) {
+            const UINT orig_mips = std::max<UINT>(1u, src_tex->original_desc.MipLevels);
+            const UINT slice     = ssub / orig_mips;
+            const UINT mip       = ssub % orig_mips;
+            if (mip >= 1u && orig_mips > 1u) {
+                const UINT low_sub = slice * (orig_mips - 1u) + (mip - 1u);
+                real_->CopySubresourceRegion(dst, dsub, dx, dy, dz, src_tex->tex_low, low_sub, box);
+            } else {
+                VSTC_WARN("Context", "CopySubresourceRegion from Cold Mip 0 (tex id=%u) skipped", src_tex->id);
+            }
         } else {
             VSTC_WARN("Context", "CopySubresourceRegion from Cold Mip 0 (tex id=%u) skipped", src_tex->id);
         }
@@ -516,9 +534,38 @@ void ContextProxy::CopySubresourceRegionImpl(
     }
 
     // Destination is managed
-    const UINT mip = dsub;
-    if (mip >= dst_tex->original_desc.MipLevels)
+    const UINT dst_mips = std::max<UINT>(1u, dst_tex->original_desc.MipLevels);
+    const UINT dst_arr  = std::max<UINT>(1u, dst_tex->original_desc.ArraySize);
+    const UINT dst_slice = dsub / dst_mips;
+    const UINT mip       = dsub % dst_mips;
+    if (dst_slice >= dst_arr || mip >= dst_mips)
         return;
+
+    if (dst_tex->is_static_cold) {
+        if (mip == 0u || dst_mips <= 1u) return;
+        ID3D11Resource* real_src = src;
+        UINT            real_ssub = ssub;
+        if (src_tex) {
+            if (auto* tf = src_tex->tex_full.load(std::memory_order_acquire)) {
+                real_src = tf;
+            } else if (!src_tex->is_downsampled_mip1) {
+                const UINT smips = std::max<UINT>(1u, src_tex->original_desc.MipLevels);
+                const UINT sslice = ssub / smips;
+                const UINT smip   = ssub % smips;
+                if (smip >= 1u && smips > 1u) {
+                    real_src  = src_tex->tex_low;
+                    real_ssub = sslice * (smips - 1u) + (smip - 1u);
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        const UINT low_dsub = dst_slice * (dst_mips - 1u) + (mip - 1u);
+        real_->CopySubresourceRegion(dst_tex->tex_low, low_dsub, dx, dy, dz, real_src, real_ssub, box);
+        return;
+    }
 
     InvalidateStaleUpgradeOnWrite(dst_tex, core_);
 
@@ -629,16 +676,52 @@ void STDMETHODCALLTYPE ContextProxy::CopyResource(ID3D11Resource* dst, ID3D11Res
     const UINT mips = dst_tex
         ? dst_tex->original_desc.MipLevels
         : src_tex->original_desc.MipLevels;
+    const UINT arr = std::max<UINT>(1u, dst_tex
+        ? dst_tex->original_desc.ArraySize
+        : src_tex->original_desc.ArraySize);
 
-    for (UINT m = 0; m < mips; ++m) {
-        CopySubresourceRegionImpl(dst, m, 0, 0, 0, src, m, nullptr);
+    for (UINT s = 0; s < arr; ++s) {
+        for (UINT m = 0; m < mips; ++m) {
+            const UINT sub = s * mips + m;
+            CopySubresourceRegionImpl(dst, sub, 0, 0, 0, src, sub, nullptr);
+        }
+    }
+}
+
+void STDMETHODCALLTYPE ContextProxy::OMSetRenderTargets(
+    UINT n, ID3D11RenderTargetView* const* rt, ID3D11DepthStencilView* ds)
+{
+    real_->OMSetRenderTargets(n, rt, ds);
+    if (is_immediate_ && core_ && ((++vr_om_counter_ & 63u) == 0u)) {
+        core_->MaybeTickVrFrame();
+    }
+}
+
+void STDMETHODCALLTYPE ContextProxy::Flush() {
+    real_->Flush();
+    if (is_immediate_ && core_) {
+        core_->MaybeTickVrFrame();
+    }
+}
+
+void STDMETHODCALLTYPE ContextProxy::Flush1(D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent) {
+    if (real3_) {
+        real3_->Flush1(ContextType, hEvent);
+    }
+    if (is_immediate_ && core_) {
+        core_->MaybeTickVrFrame();
     }
 }
 
 void STDMETHODCALLTYPE ContextProxy::ExecuteCommandList(ID3D11CommandList* cl, BOOL rs) {
     vstc::log::SetLastStage("Ctx::ExecuteCommandList", core_ ? core_->CurrentFrame() : 0);
-    DeferredBindGuard deferred_guard(core_, core_ != nullptr);
-    real_->ExecuteCommandList(cl, rs);
+    {
+        DeferredBindGuard deferred_guard(core_, core_ != nullptr);
+        real_->ExecuteCommandList(cl, rs);
+    }
+    if (is_immediate_ && core_) {
+        core_->MaybeTickVrFrame();
+    }
 }
 
 HRESULT STDMETHODCALLTYPE ContextProxy::FinishCommandList(BOOL rd, ID3D11CommandList** cl) {

@@ -135,6 +135,22 @@ void ApplyKeyValue(RuntimeSettings& cfg, const std::string& key_raw, const std::
         cfg.pak_mmap = TryParseBool(val, cfg.pak_mmap);
     } else if (key == "purge_terrain_cache" || key == "vstc_purge_terrain_cache") {
         cfg.purge_terrain_cache = TryParseBool(val, cfg.purge_terrain_cache);
+    } else if (key == "vram_high_pct" || key == "vstc_vram_high_pct") {
+        const float pct = std::strtof(val.c_str(), nullptr);
+        if (pct >= 40.0f && pct <= 95.0f) {
+            cfg.vram_high_watermark = pct * 0.01f;
+        }
+    } else if (key == "vram_low_pct" || key == "vstc_vram_low_pct") {
+        const float pct = std::strtof(val.c_str(), nullptr);
+        if (pct >= 30.0f && pct <= 90.0f) {
+            cfg.vram_low_watermark = pct * 0.01f;
+        }
+    } else if (key == "manage_tex_arrays" || key == "vstc_manage_tex_arrays") {
+        cfg.manage_tex_arrays = TryParseBool(val, cfg.manage_tex_arrays);
+    } else if (key == "manage_rgba8" || key == "vstc_manage_rgba8") {
+        cfg.manage_rgba8 = TryParseBool(val, cfg.manage_rgba8);
+    } else if (key == "vr_flush_tick" || key == "vstc_vr_flush_tick") {
+        cfg.vr_flush_tick = TryParseBool(val, cfg.vr_flush_tick);
     }
 }
 
@@ -210,6 +226,17 @@ RuntimeSettings LoadRuntimeSettings() {
     ApplyEnvVar(cfg, L"VSTC_LZ4_RAM_MAX_MB", "lz4_ram_max_mb");
     ApplyEnvVar(cfg, L"VSTC_PAK_MMAP", "pak_mmap");
     ApplyEnvVar(cfg, L"VSTC_PURGE_TERRAIN_CACHE", "purge_terrain_cache");
+    ApplyEnvVar(cfg, L"VSTC_VRAM_HIGH_PCT", "vram_high_pct");
+    ApplyEnvVar(cfg, L"VSTC_VRAM_LOW_PCT", "vram_low_pct");
+    ApplyEnvVar(cfg, L"VSTC_MANAGE_TEX_ARRAYS", "manage_tex_arrays");
+    ApplyEnvVar(cfg, L"VSTC_MANAGE_RGBA8", "manage_rgba8");
+    ApplyEnvVar(cfg, L"VSTC_VR_FLUSH_TICK", "vr_flush_tick");
+
+    if (cfg.vram_low_watermark >= cfg.vram_high_watermark - 0.04f) {
+        cfg.vram_low_watermark = std::max(0.30f, cfg.vram_high_watermark - 0.10f);
+    }
+    cfg.vram_pause_watermark = std::clamp(
+        cfg.vram_high_watermark - 0.05f, cfg.vram_low_watermark, cfg.vram_high_watermark);
 
     // Resolve relative paths (e.g. "..\bin\vstream_assets.ntcpak" in DCS bin-mt\VStream-NTC.ini)
     // against the DLL directory so process CWD never breaks asset lookup.
